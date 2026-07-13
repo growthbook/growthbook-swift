@@ -31,6 +31,8 @@ public struct GrowthBookModel {
     public var backgroundSync: Bool
     /// If `true`, features fetched remotely are cached but not applied to the running SDK.
     public var stableSession: Bool = false
+    /// How refreshes balance the on-disk cache against the network. Defaults to `.cacheFirst`.
+    public var cachePolicy: CachePolicy = .cacheFirst
     /// If `true`, the SDK will use remote features evaluation.
     public var remoteEval: Bool
     /// Additional API request headers.

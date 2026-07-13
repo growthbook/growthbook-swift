@@ -40,6 +40,9 @@ class FeaturesViewModel {
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
     private var latestRemoteEvalRequest = 0
+    /// How refreshes balance the on-disk cache against the network. Set by `GrowthBookSDK`
+    /// from the resolved `GlobalConfig`; defaults to `.cacheFirst`.
+    var cachePolicy: CachePolicy = .cacheFirst
     
     init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil) {
         self.delegate = delegate
@@ -207,8 +210,17 @@ class FeaturesViewModel {
     /// - Parameter force: fetch even while the cached features are fresh. Remote-eval results
     ///   depend on the request's attributes and forced values, so a change to those must refetch.
     func fetchFeatures(apiUrl: String?, remoteEval: Bool = false, payload: RemoteEvalParams? = nil, force: Bool = false) {
+        // .cacheOnly — never touch the network, even for a forced fetch. The cache is the only
+        // source, so it is read even then, and whether it held anything is what gets reported.
+        if cachePolicy == .cacheOnly {
+            let cacheError = fetchCachedFeatures(logging: true)
+            delegate?.featuresUpdateIsComplete(error: cacheError, isRemote: false)
+            return
+        }
+
         // Check for cache data. A forced fetch skips it: the in-memory state is already current,
-        // and the reply replaces it.
+        // and the reply replaces it. For remote eval the cache holds the evaluation for the
+        // previous inputs, so re-applying it would serve stale results until the reply lands.
         if !force {
             fetchCachedFeatures(logging: true)
         }
@@ -216,7 +228,10 @@ class FeaturesViewModel {
             delegate?.featuresUpdateIsComplete(error: .invalidAPIURL, isRemote: false)
             return
         }
-        guard force || isCacheExpired() else {
+
+        // .networkFirst always attempts the network (keeping the already-applied state on
+        // failure); .cacheFirst only fetches when the cache is expired or the fetch is forced.
+        guard force || cachePolicy == .networkFirst || isCacheExpired() else {
             delegate?.featuresUpdateIsComplete(error: nil, isRemote: true)
             return
         }

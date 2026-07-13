@@ -197,6 +197,14 @@ protocol GrowthBookProtocol: AnyObject {
         return self
     }
 
+    /// Sets how refreshes balance the on-disk cache against the network. Defaults to `.cacheFirst`.
+    /// - Parameter policy: CachePolicy
+    /// - Returns: GrowthBookBuilder
+    @objc public func setCachePolicy(_ policy: CachePolicy) -> GrowthBookBuilder {
+        growthBookBuilderModel.cachePolicy = policy
+        return self
+    }
+
     /// Forces specific experiments to use designated variations
     /// - Parameter forcedVariations: [String: Int]
     /// - Returns: GrowthBookBuilder
@@ -301,6 +309,7 @@ protocol GrowthBookProtocol: AnyObject {
             backgroundSync: growthBookBuilderModel.backgroundSync,
             stableSession: growthBookBuilderModel.stableSession,
             remoteEval: growthBookBuilderModel.remoteEval,
+            cachePolicy: growthBookBuilderModel.cachePolicy,
             trackingClosure: growthBookBuilderModel.trackingClosure,
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
@@ -647,6 +656,7 @@ protocol GrowthBookProtocol: AnyObject {
         let globalConfig = contextManager.getGlobalConfig()
         // Set on the preload path too: later refreshes and streamed payloads need it
         featureVM.encryptionKey = globalConfig.encryptionKey ?? ""
+        featureVM.cachePolicy = globalConfig.cachePolicy
 
         if let features = features {
             contextManager.updateEvalData { data in

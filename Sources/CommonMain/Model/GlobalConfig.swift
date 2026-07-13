@@ -44,6 +44,8 @@ import Foundation
   public let stableSession: Bool
   /// Enable to use remote evaluation
   public let remoteEval: Bool
+  /// How refreshes balance the on-disk cache against the network.
+  public let cachePolicy: CachePolicy
   /// A function that takes experiment and result as arguments.
   public let trackingClosure: (Experiment, ExperimentResult) -> Void
   /// Sticky bucketing is enabled if stickyBucketService is available
@@ -61,6 +63,7 @@ import Foundation
     backgroundSync: Bool = false,
     stableSession: Bool = false,
     remoteEval: Bool = false,
+    cachePolicy: CachePolicy = .cacheFirst,
     trackingClosure: @escaping (Experiment, ExperimentResult) -> Void,
     stickyBucketService: StickyBucketServiceProtocol? = nil,
     plugins: [GrowthBookPlugin] = []) {
@@ -72,6 +75,7 @@ import Foundation
     self.backgroundSync = backgroundSync
     self.stableSession = stableSession
     self.remoteEval = remoteEval
+    self.cachePolicy = cachePolicy
     self.trackingClosure = trackingClosure
     self.stickyBucketService = stickyBucketService
     self.plugins = plugins
