@@ -790,7 +790,7 @@ protocol GrowthBookProtocol: AnyObject {
                 stickyBucketIdentifierAttributes: evalData.stickyBucketIdentifierAttributes,
                 stickyBucketService: globalConfig.stickyBucketService,
                 isQaMode: globalConfig.isQaMode,
-                trackingClosure: globalConfig.trackingClosure,
+                trackingClosure: contextManager.effectiveTrackingClosure,
                 features: evalData.features,
                 backgroundSync: globalConfig.backgroundSync,
                 remoteEval: globalConfig.remoteEval,
@@ -1226,6 +1226,21 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Sets custom attribute values that override the default ones
     /// - Parameter overrides: Ant
+    /// Replaces the tracking callback after the SDK has been built.
+    ///
+    /// The callback given to the builder is normally enough, but on Apple platforms the analytics
+    /// sink often does not exist yet at that point — it appears after the tracking-consent prompt,
+    /// after login, or after a third-party SDK finishes starting. Without this, the only way to
+    /// bridge that gap is a closure over a mutable holder, which every caller has to build.
+    ///
+    /// The next evaluation uses the new sink; evaluations already in flight keep the old one.
+    /// - Parameter trackingCallback: the sink experiment exposures are reported to.
+    @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
+        withLock {
+            contextManager.setTrackingClosure(trackingCallback)
+        }
+    }
+
     @objc public func setAttributeOverrides(overrides: Any) {
         withLock {
             self.attributeOverrides = JSON(overrides)

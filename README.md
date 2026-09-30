@@ -430,6 +430,20 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>
     .initializer()
 ```
 
+### Changing the tracking callback at runtime
+
+The callback passed to the builder is usually enough, but the analytics sink often does not exist
+yet at that point — it appears after the tracking-consent prompt, after login, or after a
+third-party SDK finishes starting.
+
+```swift
+sdkInstance.setTrackingCallback { experiment, result in
+    analytics.track("Experiment Viewed", ["experimentId": experiment.key])
+}
+```
+
+The next evaluation reports to the new sink; evaluations already in flight keep the old one.
+
 ## Remote Evaluation
 
 This mode brings the security benefits of a backend SDK to the front end by evaluating feature flags exclusively on a private server. Using Remote Evaluation ensures that any sensitive information within targeting rules or unused feature variations are never seen by the client. Note that Remote Evaluation should not be used in a backend context.

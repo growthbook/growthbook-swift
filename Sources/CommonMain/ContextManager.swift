@@ -55,6 +55,28 @@ import Foundation
   ///
   /// **Note:** The `StackContext` is reset on each new context creation,
   /// ensuring clean state for feature evaluation.
+  /// Tracking sink installed after init, if any. Layered over `globalConfig.trackingClosure`
+  /// rather than replacing it, because `GlobalConfig` is immutable by design — everything in it is
+  /// fixed when the SDK is built. This is the one mutable exception, and it lives here so every
+  /// evaluation reads the same sink from the same place.
+  private var trackingClosureOverride: ((Experiment, ExperimentResult) -> Void)?
+
+  /// The sink evaluation should use: the override when one was installed, otherwise the closure the
+  /// SDK was built with.
+  var effectiveTrackingClosure: (Experiment, ExperimentResult) -> Void {
+    trackingClosureOverride ?? globalConfig.trackingClosure
+  }
+
+  /// Installs a tracking sink after construction.
+  ///
+  /// The cache is dropped defensively. Today every evaluation calls `syncFromEvaluation`, which
+  /// invalidates it anyway, so no test can tell the difference — but that makes the correctness of
+  /// this setter depend on an unrelated method, which is not a property worth relying on.
+  func setTrackingClosure(_ closure: @escaping (Experiment, ExperimentResult) -> Void) {
+    trackingClosureOverride = closure
+    invalidateCache()
+  }
+
   public func getEvalContext() -> EvalContext {
     if let cached = cachedEvalContext {
       return cached
@@ -191,7 +213,7 @@ import Foundation
       stickyBucketService: globalConfig.stickyBucketService,
       isQaMode: globalConfig.isQaMode,
       url: evalData.url,
-      trackingClosure: globalConfig.trackingClosure,
+      trackingClosure: effectiveTrackingClosure,
       pluginRegistry: globalConfig.pluginRegistry
     )
     
