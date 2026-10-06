@@ -1,0 +1,137 @@
+import XCTest
+@testable import GrowthBook
+
+/// Covers `subscribe` receiving experiments that a feature rule ran.
+///
+/// Experiments usually reach users through feature rules rather than a direct `run(experiment:)`,
+/// so a subscriber that only heard about direct runs saw almost nothing — the same gap the JS SDK
+/// closes by reporting every evaluation into `onExperimentEval`.
+class SubscribeFeatureExperimentsTests: XCTestCase {
+
+    /// A feature whose rule runs an experiment, split evenly so the user lands in it.
+    private func makeSDK(
+        featureKey: String = "exp-feature",
+        experimentKey: String,
+        userId: String = "user-1",
+        trackingCallback: @escaping TrackingCallback = { _, _ in }
+    ) -> GrowthBookSDK {
+        let payload = """
+        {"features":{"\(featureKey)":{"defaultValue":"off","rules":[
+            {"key":"\(experimentKey)","variations":["a","b"],"weights":[0.5,0.5],"coverage":1}
+        ]}}}
+        """
+        return GrowthBookBuilder(
+            features: payload.data(using: .utf8)!,
+            attributes: ["id": userId],
+            trackingCallback: trackingCallback,
+            refreshHandler: nil,
+            backgroundSync: false
+        ).initializer()
+    }
+
+    @discardableResult
+    private func evaluate(_ sdk: GrowthBookSDK, _ featureKey: String = "exp-feature") -> JSON {
+        sdk.getFeatureValue(feature: featureKey, default: JSON("none"))
+    }
+
+    // MARK: - The gap being closed
+
+    func testSubscriberReceivesAnExperimentRunByAFeatureRule() {
+        var seen: [String] = []
+        let sdk = makeSDK(experimentKey: "exp-from-feature-rule")
+        sdk.subscribe { experiment, _ in seen.append(experiment.key) }
+
+        evaluate(sdk)
+
+        XCTAssertEqual(seen, ["exp-from-feature-rule"],
+                       "An experiment the user was assigned to must reach subscribers")
+    }
+
+    func testSubscriberReceivesTheResultOfThatExperiment() {
+        var received: ExperimentResult?
+        let sdk = makeSDK(experimentKey: "exp-result-delivered")
+        sdk.subscribe { _, result in received = result }
+
+        let value = evaluate(sdk)
+
+        XCTAssertNotNil(received)
+        XCTAssertEqual(received?.value.stringValue, value.stringValue,
+                       "The reported result must be the one the feature resolved to")
+    }
+
+    // MARK: - Not a stream
+
+    /// A feature rule is evaluated on every read, so reporting each evaluation would turn one
+    /// assignment into a stream of identical notifications.
+    func testRepeatedEvaluationsOfTheSameAssignmentReportOnce() {
+        var seen: [String] = []
+        let sdk = makeSDK(experimentKey: "exp-reported-once")
+        sdk.subscribe { experiment, _ in seen.append(experiment.key) }
+
+        evaluate(sdk)
+        evaluate(sdk)
+        evaluate(sdk)
+
+        XCTAssertEqual(seen.count, 1, "An unchanged assignment is not news")
+    }
+
+    /// A different user is a different assignment, so it is worth reporting even though the
+    /// experiment key is the same.
+    func testAChangedAssignmentIsReportedAgain() {
+        var seen: [Int] = []
+        let sdk = makeSDK(experimentKey: "exp-changed-assignment", userId: "user-a")
+        sdk.subscribe { _, result in seen.append(result.variationId) }
+
+        evaluate(sdk)
+
+        // Walk user ids until one lands in the other variation, so the test does not depend on the
+        // hashing of any particular id.
+        let firstVariation = seen.first
+        for candidate in (1...40).map({ "user-\($0)" }) {
+            sdk.setAttributes(attributes: ["id": candidate])
+            evaluate(sdk)
+            if seen.count > 1 { break }
+        }
+
+        XCTAssertGreaterThan(seen.count, 1, "A different variation for a new user is a new assignment")
+        XCTAssertNotEqual(seen.last, firstVariation)
+    }
+
+    // MARK: - Existing behaviour is untouched
+
+    func testDirectRunStillReachesSubscribers() {
+        var seen: [String] = []
+        let sdk = makeSDK(experimentKey: "exp-unused")
+        sdk.subscribe { experiment, _ in seen.append(experiment.key) }
+
+        _ = sdk.run(experiment: Experiment(key: "exp-direct-run", variations: ["a", "b"]))
+
+        XCTAssertEqual(seen, ["exp-direct-run"])
+    }
+
+    func testClearingSubscriptionsStopsReports() {
+        var seen: [String] = []
+        let sdk = makeSDK(experimentKey: "exp-after-clear")
+        sdk.subscribe { experiment, _ in seen.append(experiment.key) }
+        sdk.clearSubscriptions()
+
+        evaluate(sdk)
+
+        XCTAssertTrue(seen.isEmpty, "A cleared subscription must not be called")
+    }
+
+    /// Tracking and subscriptions are separate channels; closing the subscription gap must not
+    /// change how often the tracking callback fires.
+    func testTrackingCallbackStillFiresOncePerAssignment() {
+        var tracked: [String] = []
+        let sdk = makeSDK(experimentKey: "exp-tracking-untouched",
+                          userId: "user-tracking",
+                          trackingCallback: { experiment, _ in tracked.append(experiment.key) })
+        sdk.subscribe { _, _ in }
+
+        evaluate(sdk)
+        evaluate(sdk)
+
+        XCTAssertEqual(tracked, ["exp-tracking-untouched"])
+    }
+}

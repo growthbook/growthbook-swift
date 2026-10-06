@@ -517,7 +517,16 @@ protocol GrowthBookProtocol: AnyObject {
 /// It exposes two main methods: feature and run.
 @objc public class GrowthBookSDK: NSObject, FeaturesFlowDelegate {
     var refreshHandler: CacheRefreshHandler?
+    /// Whether the feature-triggered sink has been installed. Installed on first subscribe.
+    private var experimentRunSinkInstalled = false
     private var subscriptions: [ExperimentRunCallback] = []
+    /// Last assignment seen per experiment key, used to report only changes.
+    ///
+    /// A feature rule is evaluated on every `getFeatureValue` call, so reporting each evaluation
+    /// would turn one assignment into a stream of identical notifications. The JS SDK draws the
+    /// same line: it notifies when the key is new, or when participation or the variation differs
+    /// from the last one seen.
+    private var lastAssignments: [String: (inExperiment: Bool, variationId: Int)] = [:]
     private var networkDispatcher: NetworkProtocol
     private var contextManager: ContextManager
     private var featureVM: FeaturesViewModel!
@@ -813,8 +822,32 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Subscribe to all experiment execution events.
     /// - Parameter result: ExperimentRunCallback
+    /// Installs the sink feature-triggered experiments report through. Done once, lazily, because
+    /// nothing needs to be reported until someone subscribes.
+    private func installExperimentRunSinkIfNeeded() {
+        guard !experimentRunSinkInstalled else { return }
+        experimentRunSinkInstalled = true
+        contextManager.setExperimentRunSink { [weak self] experiment, result in
+            self?.reportFeatureTriggeredExperiment(experiment, result)
+        }
+    }
+
+    /// Reports an experiment a feature rule ran, when its assignment differs from the last one.
+    private func reportFeatureTriggeredExperiment(_ experiment: Experiment, _ result: ExperimentResult) {
+        withLock {
+            let assignment = (inExperiment: result.inExperiment, variationId: result.variationId)
+            if let previous = lastAssignments[experiment.key],
+               previous == assignment {
+                return
+            }
+            lastAssignments[experiment.key] = assignment
+            subscriptions.forEach { $0(experiment, result) }
+        }
+    }
+
     @objc public func subscribe(_ result: @escaping ExperimentRunCallback) {
         withLock {
+            self.installExperimentRunSinkIfNeeded()
             self.subscriptions.append(result)
         }
     }

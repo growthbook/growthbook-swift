@@ -55,6 +55,16 @@ import Foundation
   ///
   /// **Note:** The `StackContext` is reset on each new context creation,
   /// ensuring clean state for feature evaluation.
+  /// Where feature-triggered experiment results are reported. Installed by the SDK, which owns the
+  /// `subscribe` listeners; held here because the evaluators are stateless and reach the SDK only
+  /// through the context.
+  private var experimentRunSink: ((Experiment, ExperimentResult) -> Void)?
+
+  func setExperimentRunSink(_ sink: @escaping (Experiment, ExperimentResult) -> Void) {
+    experimentRunSink = sink
+    invalidateCache()
+  }
+
   public func getEvalContext() -> EvalContext {
     if let cached = cachedEvalContext {
       return cached
@@ -192,7 +202,10 @@ import Foundation
       isQaMode: globalConfig.isQaMode,
       url: evalData.url,
       trackingClosure: globalConfig.trackingClosure,
-      pluginRegistry: globalConfig.pluginRegistry
+      pluginRegistry: globalConfig.pluginRegistry,
+      experimentRunCallback: { [weak self] experiment, result in
+        self?.experimentRunSink?(experiment, result)
+      }
     )
     
     // GlobalContext is created from evalData.features, evalData.savedGroups and
