@@ -192,7 +192,8 @@ import Foundation
       isQaMode: globalConfig.isQaMode,
       url: evalData.url,
       trackingClosure: globalConfig.trackingClosure,
-      pluginRegistry: globalConfig.pluginRegistry
+      pluginRegistry: globalConfig.pluginRegistry,
+      experimentHelper: globalConfig.experimentHelper
     )
     
     // GlobalContext is created from evalData.features, evalData.savedGroups and

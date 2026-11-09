@@ -52,6 +52,10 @@ import Foundation
   public let plugins: [GrowthBookPlugin]
   /// Single registry instance shared across all evaluations.
   public let pluginRegistry: PluginRegistry
+  /// Exposures already reported by this SDK instance. Lives here, next to the registry it gates,
+  /// because it has to outlive every evaluation context the instance builds and must not be
+  /// reachable from another instance.
+  let experimentHelper = ExperimentHelper()
 
   @nonobjc public init(apiHost: String?,
     clientKey: String?,

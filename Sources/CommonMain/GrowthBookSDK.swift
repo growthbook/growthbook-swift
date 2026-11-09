@@ -601,12 +601,17 @@ protocol GrowthBookProtocol: AnyObject {
     ///
     /// The same bounded wait as `flush` applies to whatever is delivered on the way out.
     @objc public func close() {
-        let registry = withLock { contextManager.getGlobalConfig().pluginRegistry }
-        registry.close()
+        let config = withLock { contextManager.getGlobalConfig() }
+        config.pluginRegistry.close()
+        // Release the exposure history with everything else. Keeping it would only hold memory:
+        // the registry is shut for good, so nothing can be reported from this instance again.
+        config.experimentHelper.clear()
     }
 
     deinit {
-        contextManager.getGlobalConfig().pluginRegistry.close()
+        let config = contextManager.getGlobalConfig()
+        config.pluginRegistry.close()
+        config.experimentHelper.clear()
     }
 
     init(contextManager: ContextManager,
