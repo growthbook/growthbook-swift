@@ -520,13 +520,19 @@ protocol GrowthBookProtocol: AnyObject {
     /// Whether the feature-triggered sink has been installed. Installed on first subscribe.
     private var experimentRunSinkInstalled = false
     private var subscriptions: [ExperimentRunCallback] = []
-    /// Last assignment seen per experiment key, used to report only changes.
+    /// The latest assignment seen per experiment key: what to compare against, and what to hand a
+    /// subscriber that arrives after the fact.
     ///
     /// A feature rule is evaluated on every `getFeatureValue` call, so reporting each evaluation
     /// would turn one assignment into a stream of identical notifications. The JS SDK draws the
     /// same line: it notifies when the key is new, or when participation or the variation differs
     /// from the last one seen.
-    private var lastAssignments: [String: (inExperiment: Bool, variationId: Int)] = [:]
+    ///
+    /// The whole result is kept, not just the two fields the comparison needs, so a late
+    /// subscriber can be given the assignment that is already in force. That is the same shape as
+    /// the JS SDK's `_assigned`, which stores `{ experiment, result }`, and it costs nothing in
+    /// cardinality: one entry per experiment key either way.
+    private var lastAssignments: [String: (experiment: Experiment, result: ExperimentResult)] = [:]
     private var networkDispatcher: NetworkProtocol
     private var contextManager: ContextManager
     private var featureVM: FeaturesViewModel!
@@ -833,22 +839,46 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     /// Reports an experiment a feature rule ran, when its assignment differs from the last one.
+    ///
+    /// The record is updated on every evaluation, not only on the ones that are reported: it is
+    /// what a late subscriber is caught up from, so it has to hold the current result rather than
+    /// the last one that happened to be a change. The JS SDK writes `_assigned` the same way,
+    /// before deciding whether to fire.
     private func reportFeatureTriggeredExperiment(_ experiment: Experiment, _ result: ExperimentResult) {
         withLock {
-            let assignment = (inExperiment: result.inExperiment, variationId: result.variationId)
-            if let previous = lastAssignments[experiment.key],
-               previous == assignment {
-                return
-            }
-            lastAssignments[experiment.key] = assignment
+            let previous = lastAssignments[experiment.key]?.result
+            lastAssignments[experiment.key] = (experiment, result)
+
+            let changed = previous == nil
+                || previous!.inExperiment != result.inExperiment
+                || previous!.variationId != result.variationId
+            guard changed else { return }
+
             subscriptions.forEach { $0(experiment, result) }
         }
     }
 
+    /// Subscribes to experiment assignments, and hands over the ones already in force.
+    ///
+    /// Without that catch-up a subscriber only ever hears about *changes* that happen after it
+    /// arrives, and an assignment made before it subscribed is unreachable: the reporting path
+    /// stays silent precisely because nothing changed. On Apple platforms a late subscriber is the
+    /// normal case — the screen that cares about a flag is built well after the first evaluation.
+    ///
+    /// The JS SDK has the same gap and answers it with `getAllResults()`, which this SDK does not
+    /// have. Replaying here answers the same question without adding an API whose result is stale
+    /// the moment it is returned.
     @objc public func subscribe(_ result: @escaping ExperimentRunCallback) {
         withLock {
             self.installExperimentRunSinkIfNeeded()
             self.subscriptions.append(result)
+
+            // Only the new subscriber is caught up; the others have already heard these.
+            // Sorted so the order is the same on every run rather than the dictionary's.
+            for key in self.lastAssignments.keys.sorted() {
+                guard let assignment = self.lastAssignments[key] else { continue }
+                result(assignment.experiment, assignment.result)
+            }
         }
     }
 

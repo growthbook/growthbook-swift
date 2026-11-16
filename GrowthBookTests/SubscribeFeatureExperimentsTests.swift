@@ -34,6 +34,71 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         sdk.getFeatureValue(feature: featureKey, default: JSON("none"))
     }
 
+    // MARK: - A subscriber that arrives after the assignment
+
+    /// On Apple platforms the screen that cares about a flag is built well after the first
+    /// evaluation, so a late subscriber is the normal case rather than an edge one. It used to
+    /// hear nothing: the reporting path stays silent when nothing changed, which is exactly the
+    /// situation a late subscriber is in.
+    func testASubscriberAddedLaterIsGivenTheCurrentAssignment() {
+        let sdk = makeSDK(experimentKey: "late-sub-\(UUID().uuidString)")
+        var early = 0, late = 0
+
+        sdk.subscribe { _, _ in early += 1 }
+        evaluate(sdk)
+        XCTAssertEqual(early, 1)
+
+        sdk.subscribe { _, _ in late += 1 }
+
+        XCTAssertEqual(late, 1, "The assignment already in force has to be handed over")
+        XCTAssertEqual(early, 1, "...and only to the subscriber that had not heard it")
+    }
+
+    /// The caught-up report carries the real assignment, not a placeholder.
+    func testTheCaughtUpReportCarriesTheAssignment() {
+        let key = "late-payload-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: key)
+
+        sdk.subscribe { _, _ in }
+        evaluate(sdk)
+
+        var seenKey: String?
+        var seenInExperiment: Bool?
+        sdk.subscribe { experiment, result in
+            seenKey = experiment.key
+            seenInExperiment = result.inExperiment
+        }
+
+        XCTAssertEqual(seenKey, key)
+        XCTAssertEqual(seenInExperiment, true)
+    }
+
+    /// Catching up is not re-reporting: the next evaluation of an unchanged assignment still says
+    /// nothing, to the late subscriber as much as to the early one.
+    func testCatchingUpDoesNotRestartTheStream() {
+        let sdk = makeSDK(experimentKey: "late-quiet-\(UUID().uuidString)")
+        var late = 0
+
+        sdk.subscribe { _, _ in }
+        evaluate(sdk)
+        sdk.subscribe { _, _ in late += 1 }
+        XCTAssertEqual(late, 1)
+
+        evaluate(sdk)
+        evaluate(sdk)
+        XCTAssertEqual(late, 1, "An unchanged assignment is still not a report")
+    }
+
+    /// Nothing to catch up on when nothing has been evaluated yet.
+    func testSubscribingBeforeAnyEvaluationReportsNothing() {
+        let sdk = makeSDK(experimentKey: "late-empty-\(UUID().uuidString)")
+        var calls = 0
+
+        sdk.subscribe { _, _ in calls += 1 }
+
+        XCTAssertEqual(calls, 0)
+    }
+
     // MARK: - The gap being closed
 
     func testSubscriberReceivesAnExperimentRunByAFeatureRule() {
