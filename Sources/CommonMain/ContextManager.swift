@@ -45,16 +45,6 @@ import Foundation
     self.evalData = evalData
   }
 
-  /// Creates a new `EvalContext` from the current configuration and data.
-  ///
-  /// The context is cached and reused until invalidated by data updates.
-  /// Each call returns the same cached instance until `updateEvalData()` or
-  /// `syncFromEvaluation()` is called, which invalidates the cache.
-  ///
-  /// - Returns: A new or cached `EvalContext` instance
-  ///
-  /// **Note:** The `StackContext` is reset on each new context creation,
-  /// ensuring clean state for feature evaluation.
   /// Tracking sink installed after init, if any. Layered over `globalConfig.trackingClosure`
   /// rather than replacing it, because `GlobalConfig` is immutable by design — everything in it is
   /// fixed when the SDK is built. This is the one mutable exception, and it lives here so every
@@ -77,6 +67,16 @@ import Foundation
     invalidateCache()
   }
 
+  /// Creates a new `EvalContext` from the current configuration and data.
+  ///
+  /// The context is cached and reused until invalidated by data updates.
+  /// Each call returns the same cached instance until `updateEvalData()` or
+  /// `syncFromEvaluation()` is called, which invalidates the cache.
+  ///
+  /// - Returns: A new or cached `EvalContext` instance
+  ///
+  /// **Note:** The `StackContext` is reset on each new context creation,
+  /// ensuring clean state for feature evaluation.
   public func getEvalContext() -> EvalContext {
     if let cached = cachedEvalContext {
       return cached

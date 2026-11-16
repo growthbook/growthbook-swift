@@ -1224,8 +1224,6 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
-    /// Sets custom attribute values that override the default ones
-    /// - Parameter overrides: Ant
     /// Replaces the tracking callback after the SDK has been built.
     ///
     /// The callback given to the builder is normally enough, but on Apple platforms the analytics
@@ -1241,6 +1239,8 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
+    /// Sets custom attribute values that override the default ones
+    /// - Parameter overrides: Any
     @objc public func setAttributeOverrides(overrides: Any) {
         withLock {
             self.attributeOverrides = JSON(overrides)
