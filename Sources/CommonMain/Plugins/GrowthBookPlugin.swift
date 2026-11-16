@@ -253,10 +253,14 @@ public struct FeatureEvaluatedEvent: Encodable {
     private let properties: Properties
     public let attributes: JSON
 
-    /// Keyed on the attributes as well as the evaluation: feature usage belongs to whoever was
-    /// evaluated, and nothing in the event itself says who that was.
+    /// The identifying attributes this event belongs to, or nil when none were configured or none
+    /// were present. Only these enter the dedupe key — see `Config.dedupeKeyAttributes`.
+    private let identity: JSON?
+
+    /// Keyed on who was evaluated as well as on the evaluation: feature usage belongs to someone,
+    /// and nothing in the event itself says who.
     var dedupeKey: String? {
-        ingestDedupeKey(eventName: Self.eventName, properties: properties, identity: attributes)
+        ingestDedupeKey(eventName: Self.eventName, properties: properties, identity: identity)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -264,7 +268,13 @@ public struct FeatureEvaluatedEvent: Encodable {
             .encode(to: encoder)
     }
 
-    public init(featureKey: String, result: FeatureResult, attributes: JSON) {
+    /// - Parameter dedupeKeyAttributes: which attributes identify the unit this evaluation
+    ///   belongs to. Narrowing to these rather than taking the whole map is what keeps an
+    ///   unrelated attribute moving — `sessionCount`, `appVersion` — from re-reporting every
+    ///   feature.
+    public init(featureKey: String, result: FeatureResult, attributes: JSON, dedupeKeyAttributes: [String] = []) {
+        let identifying = attributes.dictionaryValue.filter { dedupeKeyAttributes.contains($0.key) }
+        self.identity = identifying.isEmpty ? nil : JSON(identifying)
         self.properties = Properties(
             feature: featureKey,
             value: result.value,

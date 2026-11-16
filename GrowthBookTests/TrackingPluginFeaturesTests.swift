@@ -29,6 +29,7 @@ final class TrackingPluginFeaturesTests: XCTestCase {
     /// what was buffered rather than about timing.
     private func makePlugin(
         dedupeCacheSize: Int = GrowthBookTrackingPlugin.Config.defaultDedupeCacheSize,
+        dedupeKeyAttributes: [String] = GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes,
         enableFeatureUsageEvents: Bool = true,
         into recorder: Recorder
     ) -> GrowthBookTrackingPlugin {
@@ -37,6 +38,7 @@ final class TrackingPluginFeaturesTests: XCTestCase {
                 batchSize: 10_000,
                 batchTimeout: 600,
                 dedupeCacheSize: dedupeCacheSize,
+                dedupeKeyAttributes: dedupeKeyAttributes,
                 enableFeatureUsageEvents: enableFeatureUsageEvents
             )
         ) { request, completion in
@@ -144,7 +146,7 @@ final class TrackingPluginFeaturesTests: XCTestCase {
     /// encodes. Without sorting, the same user would look like a new one at random.
     func testAttributeOrderDoesNotSplitTheKey() {
         let recorder = Recorder()
-        let plugin = makePlugin(into: recorder)
+        let plugin = makePlugin(dedupeKeyAttributes: ["id", "plan", "country"], into: recorder)
         plugin.initialize(clientKey: "sdk-test")
 
         plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
@@ -162,13 +164,58 @@ final class TrackingPluginFeaturesTests: XCTestCase {
     /// random re-reporting one level down.
     func testNestedAttributeOrderDoesNotSplitTheKey() {
         let recorder = Recorder()
-        let plugin = makePlugin(into: recorder)
+        let plugin = makePlugin(dedupeKeyAttributes: ["user"], into: recorder)
         plugin.initialize(clientKey: "sdk-test")
 
         plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
                                   attributes: JSON(["user": ["id": "A", "tier": "gold"]]))
         plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
                                   attributes: JSON(["user": ["tier": "gold", "id": "A"]]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// The reason the key is narrowed to the identifying attributes rather than taking the whole
+    /// map. `sessionCount`, `appVersion`, `lastSeen` move on their own; keying on all of them
+    /// would re-report every feature on every move — the same churn that keeps exposures off the
+    /// attribute map.
+    func testAnUnrelatedAttributeChangeDoesNotReReportUsage() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "sessionCount": 1, "appVersion": "1.0"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "sessionCount": 2, "appVersion": "1.1"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1, "Only the identifying attributes may split the key")
+    }
+
+    /// An app that identifies its users by something other than `id` has to say so — otherwise the
+    /// configured attribute is absent, nothing identifies the event, and users collapse again.
+    func testTheIdentifyingAttributesAreConfigurable() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: ["userId"], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["userId": "A"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["userId": "B"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2)
+    }
+
+    /// Configuring none restores the reference SDK's single-user default: no identity in the key.
+    func testNoIdentifyingAttributesMeansNoIdentityInTheKey() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: [], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "user-A"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "user-B"]))
         plugin.close()
 
         XCTAssertEqual(recorder.events.count, 1)

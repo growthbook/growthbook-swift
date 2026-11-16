@@ -22,6 +22,21 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         /// How many recent event keys to remember when suppressing duplicates. Zero turns
         /// deduplication off and sends every evaluation.
         public let dedupeCacheSize: Int
+        /// Attributes that identify *who* a feature evaluation belongs to, and the only ones that
+        /// enter its dedupe key.
+        ///
+        /// A `Feature Evaluated` event names no unit of its own, so without any of these two
+        /// people reading the same flag to the same value collapse into one event. Keying on the
+        /// whole attribute map would fix that and cause the opposite problem: `sessionCount`,
+        /// `appVersion` or `lastSeen` move on their own, and every move would re-report every
+        /// feature. Naming the identifying attributes draws the line where the reference SDK's
+        /// `dedupeKeyAttributes` draws it.
+        ///
+        /// Defaults to `["id"]`, the attribute GrowthBook buckets on unless told otherwise. An app
+        /// that identifies users by some other attribute has to say so here, or its users will
+        /// collapse into one again. Empty means no identity in the key at all, which is what the
+        /// single-user reference SDK does by default.
+        public let dedupeKeyAttributes: [String]
         /// When false, feature evaluations stop being reported. Experiment exposures and events
         /// raised through `logEvent` are unaffected — an app that only needs exposures can drop
         /// the far larger volume of usage events without losing its experiment data.
@@ -31,18 +46,21 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         public static let defaultBatchSize    = 100
         public static let defaultBatchTimeout: TimeInterval = 10.0
         public static let defaultDedupeCacheSize = 1000
+        public static let defaultDedupeKeyAttributes = ["id"]
 
         public init(
             ingestorHost: String = defaultIngestorHost,
             batchSize: Int = defaultBatchSize,
             batchTimeout: TimeInterval = defaultBatchTimeout,
             dedupeCacheSize: Int = defaultDedupeCacheSize,
+            dedupeKeyAttributes: [String] = defaultDedupeKeyAttributes,
             enableFeatureUsageEvents: Bool = true
         ) {
             self.ingestorHost = ingestorHost
             self.batchSize = batchSize
             self.batchTimeout = batchTimeout
             self.dedupeCacheSize = dedupeCacheSize
+            self.dedupeKeyAttributes = dedupeKeyAttributes
             self.enableFeatureUsageEvents = enableFeatureUsageEvents
         }
     }
@@ -158,7 +176,7 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         guard config.enableFeatureUsageEvents else { return }
         queue.async {
             guard self.isInitialized else { return }
-            self.enqueue(.featureEvaluated(FeatureEvaluatedEvent(featureKey: featureKey, result: result, attributes: attributes ?? JSON([:]))))
+            self.enqueue(.featureEvaluated(FeatureEvaluatedEvent(featureKey: featureKey, result: result, attributes: attributes ?? JSON([:]), dedupeKeyAttributes: self.config.dedupeKeyAttributes)))
         }
     }
 
