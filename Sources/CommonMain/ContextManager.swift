@@ -51,13 +51,41 @@ import Foundation
   /// evaluation reads the same sink from the same place.
   private var trackingClosureOverride: ((Experiment, ExperimentResult) -> Void)?
 
-  /// The sink evaluation should use: the override when one was installed, otherwise the closure the
-  /// SDK was built with.
+  /// Exposures that happened while no sink was installed, keyed by their dedup key.
+  ///
+  /// A dictionary rather than a list: the dedup history marks an exposure as reported the first
+  /// time it is seen, whatever it was reported *to*, so the same exposure can arrive here more
+  /// than once and must not be delivered twice. Keying it also bounds the memory — by the number
+  /// of distinct exposures, not the number of evaluations. The reference SDK keeps the same shape,
+  /// a `Map` keyed by `getExperimentDedupeKey`.
+  private var deferredExposures: [String: (Experiment, ExperimentResult)] = [:]
+
+  /// The sink evaluation should use: the override when one was installed, otherwise the closure
+  /// the SDK was built with — or, when the app supplied none, one that holds the exposure until a
+  /// sink arrives.
   var effectiveTrackingClosure: (Experiment, ExperimentResult) -> Void {
-    trackingClosureOverride ?? globalConfig.trackingClosure
+    if let trackingClosureOverride { return trackingClosureOverride }
+    guard globalConfig.hasTrackingSink else {
+      return { [weak self] experiment, result in
+        self?.deferExposure(experiment, result)
+      }
+    }
+    return globalConfig.trackingClosure
   }
 
-  /// Installs a tracking sink after construction.
+  private func deferExposure(_ experiment: Experiment, _ result: ExperimentResult) {
+    deferredExposures[ExperimentHelper.dedupeKey(experiment, result)] = (experiment, result)
+  }
+
+  /// Installs a tracking sink after construction, and hands it whatever was held for it.
+  ///
+  /// The held exposures are delivered here rather than on the next evaluation, because there may
+  /// not be one: the dedup history already counts them as reported, so re-evaluating the same
+  /// experiment for the same user reports nothing. Flushing is also what the reference SDK does —
+  /// `setTrackingCallback` calls `fireDeferredTrackingCalls` immediately.
+  ///
+  /// Plugins are not replayed. They are told about an exposure when it is evaluated, independently
+  /// of this sink, so they already have it; calling them again would ingest the event twice.
   ///
   /// The cache is dropped defensively. Today every evaluation calls `syncFromEvaluation`, which
   /// invalidates it anyway, so no test can tell the difference — but that makes the correctness of
@@ -65,6 +93,12 @@ import Foundation
   func setTrackingClosure(_ closure: @escaping (Experiment, ExperimentResult) -> Void) {
     trackingClosureOverride = closure
     invalidateCache()
+
+    let held = deferredExposures
+    deferredExposures = [:]
+    for (experiment, result) in held.values {
+      closure(experiment, result)
+    }
   }
 
   /// Creates a new `EvalContext` from the current configuration and data.

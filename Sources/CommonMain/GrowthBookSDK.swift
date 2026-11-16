@@ -22,6 +22,11 @@ protocol GrowthBookProtocol: AnyObject {
     private var networkDispatcher: NetworkProtocol = CoreNetworkClient()
     private var cachingManager: CachingLayer
     private var ttlSeconds: Int
+    /// Whether the caller handed us a sink. `GrowthBookModel.trackingClosure` cannot say: it holds
+    /// a no-op when none was given, which is indistinguishable from a no-op the caller meant.
+    /// The model-based initialisers assume one was supplied, since their model already carries a
+    /// closure and nothing in it records where that closure came from.
+    private var hasTrackingSink = true
 
     @nonobjc public init(
         growthBookBuilderModel: GrowthBookModel,
@@ -66,7 +71,7 @@ protocol GrowthBookProtocol: AnyObject {
         encryptionKey: String? = nil,
         attributes: [String: Any],
         features: Data? = nil,
-        trackingCallback: @escaping TrackingCallback,
+        trackingCallback: TrackingCallback? = nil,
         refreshHandler: CacheRefreshHandler? = nil,
         backgroundSync: Bool = false,
         remoteEval: Bool = false,
@@ -80,7 +85,7 @@ protocol GrowthBookProtocol: AnyObject {
                 encryptionKey: encryptionKey,
                 features: features,
                 attributes: JSON(attributes),
-                trackingClosure: trackingCallback,
+                trackingClosure: trackingCallback ?? { _, _ in },
                 backgroundSync: backgroundSync,
                 remoteEval: remoteEval,
                 apiRequestHeaders: apiRequestHeaders,
@@ -93,13 +98,14 @@ protocol GrowthBookProtocol: AnyObject {
             )
             self.cachingManager = CachingManager(apiKey: clientKey)
             self.ttlSeconds = ttlSeconds
+            self.hasTrackingSink = trackingCallback != nil
         }
 
 
     @objc public init(
         features: Data,
         attributes: [String: Any],
-        trackingCallback: @escaping TrackingCallback,
+        trackingCallback: TrackingCallback? = nil,
         refreshHandler: CacheRefreshHandler? = nil,
         backgroundSync: Bool,
         remoteEval: Bool = false,
@@ -110,7 +116,7 @@ protocol GrowthBookProtocol: AnyObject {
             growthBookBuilderModel = GrowthBookModel(
                 features: features,
                 attributes: JSON(attributes),
-                trackingClosure: trackingCallback,
+                trackingClosure: trackingCallback ?? { _, _ in },
                 backgroundSync: backgroundSync,
                 remoteEval: remoteEval,
                 apiRequestHeaders: apiRequestHeaders,
@@ -124,6 +130,7 @@ protocol GrowthBookProtocol: AnyObject {
             )
             self.cachingManager = CachingManager()
             self.ttlSeconds = ttlSeconds
+            self.hasTrackingSink = trackingCallback != nil
         }
 
 
@@ -132,7 +139,7 @@ protocol GrowthBookProtocol: AnyObject {
         clientKey: String,
         encryptionKey: String? = nil,
         attributes: JSON,
-        trackingCallback: @escaping TrackingCallback,
+        trackingCallback: TrackingCallback? = nil,
         refreshHandler: CacheRefreshHandler?,
         backgroundSync: Bool,
         remoteEval: Bool = false,
@@ -145,7 +152,7 @@ protocol GrowthBookProtocol: AnyObject {
             clientKey: clientKey,
             encryptionKey: encryptionKey,
             attributes: JSON(attributes),
-            trackingClosure: trackingCallback,
+            trackingClosure: trackingCallback ?? { _, _ in },
             backgroundSync: backgroundSync,
             remoteEval: remoteEval,
             apiRequestHeaders: apiRequestHeaders,
@@ -158,6 +165,7 @@ protocol GrowthBookProtocol: AnyObject {
         )
         self.cachingManager = CachingManager(apiKey: clientKey)
         self.ttlSeconds = ttlSeconds
+        self.hasTrackingSink = trackingCallback != nil
     }
 
     /// Set Refresh Handler - Will be called when cache is refreshed
@@ -305,6 +313,7 @@ protocol GrowthBookProtocol: AnyObject {
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
         )
+        globalConfig.hasTrackingSink = hasTrackingSink
 
         // TODO: extract parsePreloadedFeatures() and resolveInitialFeatures() helpers to
         // reduce the length of initializer() — tracked for a follow-up refactoring PR.

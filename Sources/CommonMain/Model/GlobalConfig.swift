@@ -46,6 +46,14 @@ import Foundation
   public let remoteEval: Bool
   /// A function that takes experiment and result as arguments.
   public let trackingClosure: (Experiment, ExperimentResult) -> Void
+  /// Whether the app actually supplied a sink when it built the SDK.
+  ///
+  /// `trackingClosure` cannot answer this: a caller with no analytics sink yet has to pass
+  /// something, and what they pass is a no-op. Without knowing the difference, an exposure
+  /// reported before the real sink arrives is handed to that no-op and marked delivered, and the
+  /// sink that arrives later never hears about it. Internal, so the public shape of `GlobalConfig`
+  /// is unchanged.
+  var hasTrackingSink = true
   /// Sticky bucketing is enabled if stickyBucketService is available
   public let stickyBucketService: StickyBucketServiceProtocol?
   /// Plugins that receive experiment and feature evaluation events.

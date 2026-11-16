@@ -24,7 +24,7 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         }
     }
 
-    private func makeSDK(trackingCallback: @escaping TrackingCallback) -> GrowthBookSDK {
+    private func makeSDK(trackingCallback: TrackingCallback? = nil) -> GrowthBookSDK {
         GrowthBookBuilder(
             features: MockResponse().successResponse.data(using: .utf8)!,
             attributes: ["id": "user-1"],
@@ -36,12 +36,91 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
     /// Runs an experiment and returns its result.
     ///
-    /// Every call needs its own key: `ExperimentHelper.shared` dedupes tracked exposures in a
-    /// process-wide set, so reusing a key across tests would silence the callback and the assertion
+    /// Most calls need their own key: `ExperimentHelper.shared` dedupes tracked exposures in a
+    /// process-wide set, so reusing one across tests would silence the callback and the assertion
     /// would be measuring the dedup rather than the sink.
+    ///
+    /// That silencing is not only a test artefact — it is what a real app hits when its sink
+    /// arrives after consent, which is why the cases below deliberately reuse a key instead of
+    /// stepping around it.
     @discardableResult
     private func runExperiment(_ sdk: GrowthBookSDK, key: String) -> ExperimentResult {
         sdk.run(experiment: Experiment(key: key, variations: [0, 1]))
+    }
+
+    // MARK: - Exposures that happen before the sink arrives
+
+    /// The case the feature exists for, and the one the tests above step around by giving every
+    /// run its own key. A real app evaluates before consent: the exposure is reported to whatever
+    /// sink is installed — nothing — and the dedup history marks it delivered, so re-evaluating
+    /// reports nothing either. It has to arrive when the sink does.
+    func testAnExposureFromBeforeTheSinkArrivesIsDelivered() {
+        let sdk = makeSDK()   // no sink yet: consent has not been given
+        let sink = Sink()
+
+        runExperiment(sdk, key: "pre-consent-\(UUID().uuidString)")
+        XCTAssertEqual(sink.count, 0, "Nothing can have been delivered yet")
+
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.count, 1, "The held exposure must arrive on setTrackingCallback itself")
+    }
+
+    /// ...and it arrives without a second evaluation, which is the whole point: the dedup history
+    /// already counts it, so a re-evaluation would report nothing.
+    func testTheHeldExposureNeedsNoSecondEvaluation() {
+        let sdk = makeSDK()
+        let sink = Sink()
+        let key = "no-reeval-\(UUID().uuidString)"
+
+        runExperiment(sdk, key: key)
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.count, 1)
+
+        runExperiment(sdk, key: key)   // the same exposure again
+        XCTAssertEqual(sink.count, 1, "A repeat evaluation must not report it twice")
+    }
+
+    /// The same exposure seen repeatedly before the sink arrives is still one exposure. The dedup
+    /// history marks it on the first evaluation whatever it was reported to, so it reaches the
+    /// buffer more than once and must not be delivered more than once.
+    func testTheSameExposureHeldTwiceIsDeliveredOnce() {
+        let sdk = makeSDK()
+        let sink = Sink()
+        let key = "held-twice-\(UUID().uuidString)"
+
+        runExperiment(sdk, key: key)
+        runExperiment(sdk, key: key)
+        runExperiment(sdk, key: key)
+
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.count, 1)
+    }
+
+    /// Two different exposures are two deliveries.
+    func testEveryHeldExposureIsDelivered() {
+        let sdk = makeSDK()
+        let sink = Sink()
+
+        runExperiment(sdk, key: "held-a-\(UUID().uuidString)")
+        runExperiment(sdk, key: "held-b-\(UUID().uuidString)")
+
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.count, 2)
+    }
+
+    /// Nothing is held when the app did supply a sink: those exposures were delivered as they
+    /// happened, and replaying them into a replacement sink would report them twice.
+    func testExposuresDeliveredToABuilderSinkAreNotReplayed() {
+        let first = Sink()
+        let sdk = makeSDK(trackingCallback: first.record)
+        let second = Sink()
+
+        runExperiment(sdk, key: "already-delivered-\(UUID().uuidString)")
+        XCTAssertEqual(first.count, 1)
+
+        sdk.setTrackingCallback(second.record)
+        XCTAssertEqual(second.count, 0, "The replacement sink must not be handed old exposures")
     }
 
     func testBuilderCallbackReceivesExposuresByDefault() {
