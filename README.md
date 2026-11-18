@@ -106,6 +106,7 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_HOST
     .setForcedVariations(forcedVariations: <[String: Int]>) // Pass Forced Variations
     .setLogLevel(<LoggerLevel>) // Set log level for SDK Logger, by default log level is set to `info`
     .setCacheDirectory(<CacheDirectory>) // This function configures the cache directory used by the application to the designated directory type. Subsequent cache-related operations will target this directory.
+    .setCachePolicy(<CachePolicy>) // Whether a refresh goes to the network: .cacheFirst (default), .networkFirst or .cacheOnly — see Cache Policy below
     .setStickyBucketService(stickyBucketService: StickyBucketService()) // This function creates a sticky bucket service.
     .initializer()
 ```
@@ -350,6 +351,32 @@ public struct TrackData {
 
 ```
 
+
+## Cache Policy
+
+The SDK keeps the last payload it fetched on disk. **That cache is read and applied first**, whatever the policy — so features are available straight away, before any network call finishes. The policy only decides whether a network fetch follows. The one exception is a forced fetch: in remote-eval mode, changing attributes or forced values refetches without re-applying the cache, which holds the evaluation for the old inputs.
+
+```swift
+var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <API_HOST>,
+    clientKey: <CLIENT_KEY>,
+    attributes: <[String: Any]>,
+    trackingCallback: { experiment, result in })
+    .setCachePolicy(.networkFirst)
+    .initializer()
+```
+
+| Policy | When the network is used |
+|---|---|
+| `.cacheFirst` (default) | Only when the cache has expired, `refreshCache()` included. This is what the SDK has always done. |
+| `.networkFirst` | Every time, ignoring the TTL. If the fetch fails, the cache that was already applied stays in place. |
+| `.cacheOnly` | Never, including on `refreshCache()`. |
+
+"Expired" is decided by `ttlSeconds`, the builder parameter that says how long a fetched payload stays fresh (60 seconds by default). It applies to `refreshCache()` as well, so calling it while the cache is fresh does not fetch under `.cacheFirst`.
+
+Two things worth knowing before choosing:
+
+- **`.cacheOnly` applies to `refreshCache()` too**, not just to initialization. An explicit refresh becomes a no-op, so features come solely from whatever a previous run persisted. If you want to control fetching yourself rather than disable it, see [Offline Mode](#offline-mode) instead.
+- **`.networkFirst` makes `ttlSeconds` irrelevant** for refreshes. Every `refreshCache()` and every initialization goes to the network, so a short-lived app that re-initialises often will fetch every time.
 
 ## Offline Mode
 
