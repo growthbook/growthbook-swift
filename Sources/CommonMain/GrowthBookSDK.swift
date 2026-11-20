@@ -531,6 +531,9 @@ protocol GrowthBookProtocol: AnyObject {
     /// the JS SDK's `_assigned`, which stores `{ experiment, result }`, and it costs nothing in
     /// cardinality: one entry per experiment key either way.
     private var lastAssignments: [String: (experiment: Experiment, result: ExperimentResult)] = [:]
+    /// Feature-triggered results collected during the evaluation in progress, delivered once it
+    /// has returned. See `deliverFeatureTriggeredExperiments`.
+    private var pendingFeatureExperiments: [(experiment: Experiment, result: ExperimentResult)] = []
     private var networkDispatcher: NetworkProtocol
     private var contextManager: ContextManager
     private var featureVM: FeaturesViewModel!
@@ -646,7 +649,7 @@ protocol GrowthBookProtocol: AnyObject {
         // subscriber would otherwise go unrecorded. The cost without subscribers is one dictionary
         // write per experiment evaluation.
         contextManager.setExperimentRunSink { [weak self] experiment, result in
-            self?.reportFeatureTriggeredExperiment(experiment, result)
+            self?.collectFeatureTriggeredExperiment(experiment, result)
         }
 
         // Saved groups and bandits lock with the features they arrived with: only when the
@@ -834,6 +837,25 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Subscribe to all experiment execution events.
     /// - Parameter result: ExperimentRunCallback
+    /// Called by the evaluator while a feature is still being evaluated, so it only collects.
+    ///
+    /// Notifying from here called subscribers mid-evaluation, with the feature still on the
+    /// evaluation stack: a subscriber that read the same feature — the natural reaction to its
+    /// assignment changing — was taken for a cyclic prerequisite and got the default.
+    private func collectFeatureTriggeredExperiment(_ experiment: Experiment, _ result: ExperimentResult) {
+        withLock { pendingFeatureExperiments.append((experiment, result)) }
+    }
+
+    /// Delivers what the evaluation that just returned collected, the way `run(experiment:)` notifies
+    /// after its own evaluation. The list is taken before anyone is called, so a subscriber that
+    /// evaluates in turn delivers only what its own evaluation collected.
+    private func deliverFeatureTriggeredExperiments() {
+        guard !pendingFeatureExperiments.isEmpty else { return }
+        let pending = pendingFeatureExperiments
+        pendingFeatureExperiments = []
+        pending.forEach { reportFeatureTriggeredExperiment($0.experiment, $0.result) }
+    }
+
     /// Reports an experiment a feature rule ran, when its assignment differs from the last one.
     ///
     /// The record is updated on every evaluation, not only on the ones that are reported: it is
@@ -1172,6 +1194,7 @@ protocol GrowthBookProtocol: AnyObject {
         let result = FeatureEvaluator(context: context, featureKey: id).evaluateFeature()
         contextManager.syncFromEvaluation(context)
         contextManager.getGlobalConfig().pluginRegistry.onFeatureEvaluated(featureKey: id, result: result, attributes: context.userContext.attributes)
+        deliverFeatureTriggeredExperiments()
         return result
     }
 
@@ -1219,6 +1242,8 @@ protocol GrowthBookProtocol: AnyObject {
         let context = contextManager.getEvalContext()
         let result = ExperimentEvaluator().evaluateExperiment(context: context, experiment: experiment)
         contextManager.syncFromEvaluation(context)
+        // A parent condition evaluates its feature, which can run an experiment of its own.
+        deliverFeatureTriggeredExperiments()
         return result
     }
 

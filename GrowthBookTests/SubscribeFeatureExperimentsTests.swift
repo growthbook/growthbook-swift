@@ -67,6 +67,20 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         XCTAssertEqual(received, 1, "The assignment made at launch has to reach the first subscriber")
     }
 
+    /// A subscriber reading the feature whose assignment just changed is the natural reaction to
+    /// the report. It was called mid-evaluation, while the feature was still on the evaluation
+    /// stack, so the nested read was taken for a cyclic prerequisite and returned the default.
+    func testASubscriberCanReadTheFeatureItWasToldAbout() {
+        let sdk = makeSDK(experimentKey: "reentrant-\(UUID().uuidString)")
+        var readInCallback: JSON?
+        sdk.subscribe { _, _ in readInCallback = sdk.getFeatureValue(feature: "exp-feature", default: JSON("none")) }
+
+        let value = evaluate(sdk)
+
+        XCTAssertNotEqual(value, JSON("none"))
+        XCTAssertEqual(readInCallback, value, "The subscriber saw the default instead of the assignment")
+    }
+
     /// The caught-up report carries the real assignment, not a placeholder.
     func testTheCaughtUpReportCarriesTheAssignment() {
         let key = "late-payload-\(UUID().uuidString)"
