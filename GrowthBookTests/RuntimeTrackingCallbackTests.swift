@@ -97,6 +97,22 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         XCTAssertEqual(sink.count, 1)
     }
 
+    /// An empty closure is a sink, not the absence of one: the SDK cannot tell a placeholder from a
+    /// no-op the app meant. Pins the documented contract — omit the callback until the sink exists,
+    /// because exposures handed to a placeholder are not held and do not reach the later sink.
+    func testAnEmptyBuilderCallbackCountsAsASink() {
+        let sdk = makeSDK(trackingCallback: { _, _ in })
+        let sink = Sink()
+        let key = "placeholder-\(UUID().uuidString)"
+
+        runExperiment(sdk, key: key)
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.count, 0, "An exposure given to the placeholder is not held")
+
+        runExperiment(sdk, key: key)
+        XCTAssertEqual(sink.count, 0, "...and the dedup history already counts it as delivered")
+    }
+
     /// Two different exposures are two deliveries.
     func testEveryHeldExposureIsDelivered() {
         let sdk = makeSDK()
