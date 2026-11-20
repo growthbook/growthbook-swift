@@ -46,7 +46,7 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         public static let defaultBatchSize    = 100
         public static let defaultBatchTimeout: TimeInterval = 10.0
         public static let defaultDedupeCacheSize = 1000
-        public static let defaultDedupeKeyAttributes = ["id"]
+        public static let defaultDedupeKeyAttributes = ["id", "user_id", "device_id", "anonymous_id"]
 
         public init(
             ingestorHost: String = defaultIngestorHost,

@@ -194,6 +194,40 @@ final class TrackingPluginFeaturesTests: XCTestCase {
         XCTAssertEqual(recorder.events.count, 1, "Only the identifying attributes may split the key")
     }
 
+    /// The default covers the identifiers the ingest envelope already treats as identity, so an
+    /// app keyed on `user_id`, `device_id` or `anonymous_id` rather than `id` is told apart
+    /// without configuring anything.
+    func testTheDefaultTellsUsersApartByAnyStandardIdentifier() {
+        for key in ["id", "user_id", "device_id", "anonymous_id"] {
+            let recorder = Recorder()
+            let plugin = makePlugin(into: recorder)
+            plugin.initialize(clientKey: "sdk-test")
+
+            plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON([key: "A"]))
+            plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON([key: "B"]))
+            plugin.close()
+
+            XCTAssertEqual(recorder.events.count, 2, "Two users identified by \(key) collapsed into one")
+        }
+    }
+
+    /// ...and leaves out the identifiers that move within a session. `session_id` and `page_id`
+    /// are identity columns in the envelope too, but keying on them would re-report every
+    /// feature on every new session or page.
+    func testTheDefaultIgnoresIdentifiersThatMoveWithinASession() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "session_id": "s1", "page_id": "p1"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "session_id": "s2", "page_id": "p2"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
     /// An app that identifies its users by something other than `id` has to say so — otherwise the
     /// configured attribute is absent, nothing identifies the event, and users collapse again.
     func testTheIdentifyingAttributesAreConfigurable() {
