@@ -45,16 +45,6 @@ import Foundation
     self.evalData = evalData
   }
 
-  /// Creates a new `EvalContext` from the current configuration and data.
-  ///
-  /// The context is cached and reused until invalidated by data updates.
-  /// Each call returns the same cached instance until `updateEvalData()` or
-  /// `syncFromEvaluation()` is called, which invalidates the cache.
-  ///
-  /// - Returns: A new or cached `EvalContext` instance
-  ///
-  /// **Note:** The `StackContext` is reset on each new context creation,
-  /// ensuring clean state for feature evaluation.
   /// Where feature-triggered experiment results are reported. Installed by the SDK, which owns the
   /// `subscribe` listeners; held here because the evaluators are stateless and reach the SDK only
   /// through the context.
@@ -65,6 +55,16 @@ import Foundation
     invalidateCache()
   }
 
+  /// Creates a new `EvalContext` from the current configuration and data.
+  ///
+  /// The context is cached and reused until invalidated by data updates.
+  /// Each call returns the same cached instance until `updateEvalData()` or
+  /// `syncFromEvaluation()` is called, which invalidates the cache.
+  ///
+  /// - Returns: A new or cached `EvalContext` instance
+  ///
+  /// **Note:** The `StackContext` is reset on each new context creation,
+  /// ensuring clean state for feature evaluation.
   public func getEvalContext() -> EvalContext {
     if let cached = cachedEvalContext {
       return cached

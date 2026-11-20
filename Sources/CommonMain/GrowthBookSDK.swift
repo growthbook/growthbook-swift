@@ -835,8 +835,6 @@ protocol GrowthBookProtocol: AnyObject {
         withLock { contextManager.getEvaluationData().features }
     }
 
-    /// Subscribe to all experiment execution events.
-    /// - Parameter result: ExperimentRunCallback
     /// Called by the evaluator while a feature is still being evaluated, so it only collects.
     ///
     /// Notifying from here called subscribers mid-evaluation, with the feature still on the
