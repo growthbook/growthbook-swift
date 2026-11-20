@@ -48,11 +48,12 @@ import Foundation
   public let trackingClosure: (Experiment, ExperimentResult) -> Void
   /// Whether the app actually supplied a sink when it built the SDK.
   ///
-  /// `trackingClosure` cannot answer this: a caller with no analytics sink yet has to pass
-  /// something, and what they pass is a no-op. Without knowing the difference, an exposure
-  /// reported before the real sink arrives is handed to that no-op and marked delivered, and the
-  /// sink that arrives later never hears about it. Internal, so the public shape of `GlobalConfig`
-  /// is unchanged.
+  /// `trackingClosure` cannot answer this: when the builder is given no callback it holds a no-op,
+  /// which looks the same as a no-op the caller passed. Without knowing the difference, an
+  /// exposure reported before the real sink arrives is handed to that no-op and marked delivered,
+  /// and the sink that arrives later never hears about it. False only when the builder was given
+  /// no callback; an empty closure counts as a sink. Internal, so the public shape of
+  /// `GlobalConfig` is unchanged.
   var hasTrackingSink = true
   /// Sticky bucketing is enabled if stickyBucketService is available
   public let stickyBucketService: StickyBucketServiceProtocol?

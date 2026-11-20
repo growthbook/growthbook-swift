@@ -424,8 +424,7 @@ NotificationCenter.default.addObserver(
 To enable streaming updates set backgroundSync variable to "true"
 
 ```swift
-var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>, clientKey: <GrowthBook/ClientKey>, attributes: <[String: Any]>, trackingCallback: { experiment, experimentResult in
-    }, refreshHandler: { error in
+var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>, clientKey: <GrowthBook/ClientKey>, attributes: <[String: Any]>, refreshHandler: { error in
     }, backgroundSync: true)
     .initializer()
 ```
@@ -434,7 +433,8 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>
 
 The callback passed to the builder is usually enough, but the analytics sink often does not exist
 yet at that point — it appears after the tracking-consent prompt, after login, or after a
-third-party SDK finishes starting.
+third-party SDK finishes starting. In that case leave `trackingCallback` out of the builder and
+install the sink once it exists:
 
 ```swift
 sdkInstance.setTrackingCallback { experiment, result in
@@ -442,7 +442,14 @@ sdkInstance.setTrackingCallback { experiment, result in
 }
 ```
 
-The next evaluation reports to the new sink; evaluations already in flight keep the old one.
+While no callback is installed, exposures are held. `setTrackingCallback` delivers them to the new
+sink before it returns, each one once, without waiting for a re-evaluation; later evaluations
+report to it directly.
+
+> **Note:** omit the callback rather than passing an empty one. The SDK cannot tell `{ _, _ in }`
+> from a no-op you meant, so it treats it as a sink: exposures reported to it are not held, and
+> the sink installed later never receives them. The same applies to `init(growthBookBuilderModel:)`,
+> whose model always carries a closure.
 
 ## Remote Evaluation
 

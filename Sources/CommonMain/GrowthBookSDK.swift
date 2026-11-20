@@ -1240,7 +1240,9 @@ protocol GrowthBookProtocol: AnyObject {
     /// after login, or after a third-party SDK finishes starting. Without this, the only way to
     /// bridge that gap is a closure over a mutable holder, which every caller has to build.
     ///
-    /// The next evaluation uses the new sink; evaluations already in flight keep the old one.
+    /// Exposures held while no sink was installed are delivered to this one before it returns.
+    /// They are held only when the builder was given no callback at all: an empty closure counts as
+    /// a sink, so leave the callback out until the real one exists.
     /// - Parameter trackingCallback: the sink experiment exposures are reported to.
     @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
         withLock {
