@@ -242,6 +242,24 @@ final class TrackingPluginFeaturesTests: XCTestCase {
         XCTAssertEqual(recorder.events.count, 2)
     }
 
+    /// `Config` cannot cross into Objective-C, so the identifying attributes need an initialiser of
+    /// their own there; the original one keeps its selector and the default.
+    func testObjectiveCInitialisersConfigureTheIdentifyingAttributes() {
+        let custom = GrowthBookTrackingPlugin(ingestorHost: "https://ingest.example.com", batchSize: 10,
+                                              batchTimeout: 1, dedupeCacheSize: 10,
+                                              dedupeKeyAttributes: ["accountId"],
+                                              enableFeatureUsageEvents: true)
+        XCTAssertEqual(custom.config.dedupeKeyAttributes, ["accountId"])
+
+        let legacy = GrowthBookTrackingPlugin(ingestorHost: "https://ingest.example.com", batchSize: 10,
+                                              batchTimeout: 1, dedupeCacheSize: 10,
+                                              enableFeatureUsageEvents: true)
+        XCTAssertEqual(legacy.config.dedupeKeyAttributes,
+                       GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes)
+        custom.close()
+        legacy.close()
+    }
+
     /// Configuring none restores the reference SDK's single-user default: no identity in the key.
     func testNoIdentifyingAttributesMeansNoIdentityInTheKey() {
         let recorder = Recorder()

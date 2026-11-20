@@ -69,7 +69,8 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
 
     private static let sdkVersion = gbSdkVersion
 
-    private let config: Config
+    /// Readable internally so a test can see what the Objective-C initialisers configured.
+    let config: Config
 
     // All mutable state is accessed exclusively from `queue`.
     private var clientKey: String = ""
@@ -125,6 +126,28 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
             batchSize: batchSize,
             batchTimeout: batchTimeout,
             dedupeCacheSize: dedupeCacheSize,
+            enableFeatureUsageEvents: enableFeatureUsageEvents
+        ))
+    }
+
+    /// Objective-C entry point that also names the identifying attributes for feature usage — see
+    /// `Config.dedupeKeyAttributes`. A separate initialiser so the one above keeps its selector;
+    /// without this an Objective-C app was stuck with the default, and one identifying users by
+    /// anything else had them collapse into one event with no way to fix it.
+    @objc public convenience init(
+        ingestorHost: String,
+        batchSize: Int,
+        batchTimeout: TimeInterval,
+        dedupeCacheSize: Int,
+        dedupeKeyAttributes: [String],
+        enableFeatureUsageEvents: Bool
+    ) {
+        self.init(config: Config(
+            ingestorHost: ingestorHost,
+            batchSize: batchSize,
+            batchTimeout: batchTimeout,
+            dedupeCacheSize: dedupeCacheSize,
+            dedupeKeyAttributes: dedupeKeyAttributes,
             enableFeatureUsageEvents: enableFeatureUsageEvents
         ))
     }
