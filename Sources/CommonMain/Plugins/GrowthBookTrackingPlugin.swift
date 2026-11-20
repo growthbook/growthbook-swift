@@ -29,13 +29,22 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         /// people reading the same flag to the same value collapse into one event. Keying on the
         /// whole attribute map would fix that and cause the opposite problem: `sessionCount`,
         /// `appVersion` or `lastSeen` move on their own, and every move would re-report every
-        /// feature. Naming the identifying attributes draws the line where the reference SDK's
-        /// `dedupeKeyAttributes` draws it.
+        /// feature.
         ///
-        /// Defaults to `["id"]`, the attribute GrowthBook buckets on unless told otherwise. An app
-        /// that identifies users by some other attribute has to say so here, or its users will
-        /// collapse into one again. Empty means no identity in the key at all, which is what the
-        /// single-user reference SDK does by default.
+        /// This is deliberately narrower than the reference SDK's option of the same name. In
+        /// `growthbook-tracking.ts` a configured `dedupeKeyAttributes` goes into the key of every
+        /// deduped event, `Experiment Viewed` included; here it applies to `Feature Evaluated`
+        /// only. An exposure already carries its identity — `hashAttribute` and `hashValue` are in
+        /// its properties — so adding attributes would only re-report one assignment whenever one
+        /// of them moved. The JS default is also empty, where this one is not.
+        ///
+        /// Defaults to `id`, `user_id`, `device_id` and `anonymous_id`: the identifiers the ingest
+        /// envelope already treats as identity, none of which move within a session. Absent ones
+        /// are skipped, so an app that only sets `id` keys on `id` alone. `session_id` and
+        /// `page_id` are left out because they do move. An app keyed on anything else — `userId`,
+        /// `accountId`, any camelCase spelling — must add it here, since none of those match the
+        /// default and its users would collapse into one again. Empty means no identity in the
+        /// key at all, which is what the single-user reference SDK does by default.
         public let dedupeKeyAttributes: [String]
         /// When false, feature evaluations stop being reported. Experiment exposures and events
         /// raised through `logEvent` are unaffected — an app that only needs exposures can drop
