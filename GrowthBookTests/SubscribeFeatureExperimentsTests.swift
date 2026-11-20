@@ -54,6 +54,19 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         XCTAssertEqual(early, 1, "...and only to the subscriber that had not heard it")
     }
 
+    /// The usual order on iOS: the app evaluates at launch, and the first screen that subscribes
+    /// comes later. With no subscriber at all before the evaluation, nothing was recording
+    /// assignments yet, so the first subscriber was handed nothing.
+    func testTheFirstSubscriberIsGivenAnAssignmentMadeBeforeAnyoneSubscribed() {
+        let sdk = makeSDK(experimentKey: "first-sub-\(UUID().uuidString)")
+        evaluate(sdk)
+
+        var received = 0
+        sdk.subscribe { _, _ in received += 1 }
+
+        XCTAssertEqual(received, 1, "The assignment made at launch has to reach the first subscriber")
+    }
+
     /// The caught-up report carries the real assignment, not a placeholder.
     func testTheCaughtUpReportCarriesTheAssignment() {
         let key = "late-payload-\(UUID().uuidString)"

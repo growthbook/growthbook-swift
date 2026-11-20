@@ -517,8 +517,6 @@ protocol GrowthBookProtocol: AnyObject {
 /// It exposes two main methods: feature and run.
 @objc public class GrowthBookSDK: NSObject, FeaturesFlowDelegate {
     var refreshHandler: CacheRefreshHandler?
-    /// Whether the feature-triggered sink has been installed. Installed on first subscribe.
-    private var experimentRunSinkInstalled = false
     private var subscriptions: [ExperimentRunCallback] = []
     /// The latest assignment seen per experiment key: what to compare against, and what to hand a
     /// subscriber that arrives after the fact.
@@ -642,6 +640,14 @@ protocol GrowthBookProtocol: AnyObject {
         self.cachingManager = cachingManager
         self.ttlSeconds = ttlSeconds
         super.init()
+
+        // Installed here rather than on the first `subscribe`: the sink is also what records the
+        // assignments a late subscriber is caught up from, so anything evaluated before the first
+        // subscriber would otherwise go unrecorded. The cost without subscribers is one dictionary
+        // write per experiment evaluation.
+        contextManager.setExperimentRunSink { [weak self] experiment, result in
+            self?.reportFeatureTriggeredExperiment(experiment, result)
+        }
 
         // Saved groups and bandits lock with the features they arrived with: only when the
         // features were preloaded. A payload whose features didn't load leaves all three to the
@@ -828,16 +834,6 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Subscribe to all experiment execution events.
     /// - Parameter result: ExperimentRunCallback
-    /// Installs the sink feature-triggered experiments report through. Done once, lazily, because
-    /// nothing needs to be reported until someone subscribes.
-    private func installExperimentRunSinkIfNeeded() {
-        guard !experimentRunSinkInstalled else { return }
-        experimentRunSinkInstalled = true
-        contextManager.setExperimentRunSink { [weak self] experiment, result in
-            self?.reportFeatureTriggeredExperiment(experiment, result)
-        }
-    }
-
     /// Reports an experiment a feature rule ran, when its assignment differs from the last one.
     ///
     /// The record is updated on every evaluation, not only on the ones that are reported: it is
@@ -852,7 +848,7 @@ protocol GrowthBookProtocol: AnyObject {
             let changed = previous == nil
                 || previous!.inExperiment != result.inExperiment
                 || previous!.variationId != result.variationId
-            guard changed else { return }
+            guard changed, !subscriptions.isEmpty else { return }
 
             subscriptions.forEach { $0(experiment, result) }
         }
@@ -870,7 +866,6 @@ protocol GrowthBookProtocol: AnyObject {
     /// the moment it is returned.
     @objc public func subscribe(_ result: @escaping ExperimentRunCallback) {
         withLock {
-            self.installExperimentRunSinkIfNeeded()
             self.subscriptions.append(result)
 
             // Only the new subscriber is caught up; the others have already heard these.
