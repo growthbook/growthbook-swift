@@ -22,6 +22,11 @@ class RuntimeTrackingCallbackTests: XCTestCase {
             lock.lock(); defer { lock.unlock() }
             return keys.count
         }
+
+        var recorded: [String] {
+            lock.lock(); defer { lock.unlock() }
+            return keys
+        }
     }
 
     private func makeSDK(trackingCallback: TrackingCallback? = nil) -> GrowthBookSDK {
@@ -123,6 +128,37 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
         sdk.setTrackingCallback(sink.record)
         XCTAssertEqual(sink.count, 2)
+    }
+
+    /// Held exposures arrive in the order they happened, as with the reference SDK's `Map`. A sink
+    /// that timestamps on receipt would otherwise get the sequence shuffled.
+    func testHeldExposuresAreDeliveredInTheOrderTheyHappened() {
+        let sdk = makeSDK()
+        let sink = Sink()
+        let keys = (0..<20).map { "ordered-\($0)-\(UUID().uuidString)" }
+
+        keys.forEach { runExperiment(sdk, key: $0) }
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.recorded, keys)
+    }
+
+    /// The held batch is delivered after the SDK lock is released. A sink that waits on another
+    /// thread which is itself calling into the SDK — `DispatchQueue.main.sync` while the main
+    /// thread evaluates — would otherwise deadlock.
+    func testHeldExposuresAreDeliveredOutsideTheSDKLock() {
+        let sdk = makeSDK()
+        runExperiment(sdk, key: "lock-\(UUID().uuidString)")
+
+        var otherThreadGotTheLock = false
+        sdk.setTrackingCallback { _, _ in
+            // A separate thread evaluating while the sink runs, as the main thread would. With
+            // the lock held it blocks; the timeout turns that into a failure instead of a hang.
+            let done = DispatchSemaphore(value: 0)
+            Thread { _ = sdk.isOn(feature: "onboarding"); done.signal() }.start()
+            otherThreadGotTheLock = done.wait(timeout: .now() + 2) == .success
+        }
+        XCTAssertTrue(otherThreadGotTheLock, "the sink ran while the SDK lock was held")
     }
 
     /// Nothing is held when the app did supply a sink: those exposures were delivered as they

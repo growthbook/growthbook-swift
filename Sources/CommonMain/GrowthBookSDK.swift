@@ -1245,8 +1245,12 @@ protocol GrowthBookProtocol: AnyObject {
     /// a sink, so leave the callback out until the real one exists.
     /// - Parameter trackingCallback: the sink experiment exposures are reported to.
     @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
-        withLock {
-            contextManager.setTrackingClosure(trackingCallback)
+        let held = withLock { contextManager.setTrackingClosure(trackingCallback) }
+        // Delivered after the lock is released: the app's sink may hop to another thread that
+        // is itself waiting on the SDK — a `DispatchQueue.main.sync` while the main thread
+        // evaluates — and holding the lock across a batch of calls would deadlock it.
+        for (experiment, result) in held {
+            trackingCallback(experiment, result)
         }
     }
 

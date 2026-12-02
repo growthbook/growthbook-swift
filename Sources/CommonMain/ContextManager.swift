@@ -53,12 +53,15 @@ import Foundation
 
   /// Exposures that happened while no sink was installed, keyed by their dedup key.
   ///
-  /// A dictionary rather than a list: the dedup history marks an exposure as reported the first
-  /// time it is seen, whatever it was reported *to*, so the same exposure can arrive here more
-  /// than once and must not be delivered twice. Keying it also bounds the memory — by the number
-  /// of distinct exposures, not the number of evaluations. The reference SDK keeps the same shape,
-  /// a `Map` keyed by `getExperimentDedupeKey`.
+  /// The reference SDK keeps the same shape, a `Map` keyed by `getExperimentDedupeKey`. Today a
+  /// duplicate never reaches it — the tracking closure runs only when the dedup history sees an
+  /// exposure for the first time — but keying it bounds the memory by distinct exposures rather
+  /// than evaluations, and guards against a future second caller.
   private var deferredExposures: [String: (Experiment, ExperimentResult)] = [:]
+  /// The keys of `deferredExposures` in the order they were held. A dictionary alone would
+  /// deliver them in arbitrary order; the reference SDK's `Map` keeps insertion order, and a sink
+  /// that timestamps on receipt would otherwise get the sequence shuffled.
+  private var deferredOrder: [String] = []
 
   /// The sink evaluation should use: the override when one was installed, otherwise the closure
   /// the SDK was built with — or, when the app supplied none, one that holds the exposure until a
@@ -74,13 +77,25 @@ import Foundation
   }
 
   private func deferExposure(_ experiment: Experiment, _ result: ExperimentResult) {
-    deferredExposures[ExperimentHelper.dedupeKey(experiment, result)] = (experiment, result)
+    let key = ExperimentHelper.dedupeKey(experiment, result)
+    if deferredExposures.updateValue((experiment, result), forKey: key) == nil {
+      deferredOrder.append(key)
+    }
   }
 
-  /// Installs a tracking sink after construction, and hands it whatever was held for it.
+  /// Takes the held exposures out of the buffer, oldest first.
+  private func takeDeferredExposures() -> [(Experiment, ExperimentResult)] {
+    let held = deferredOrder.compactMap { deferredExposures[$0] }
+    deferredExposures = [:]
+    deferredOrder = []
+    return held
+  }
+
+  /// Installs a tracking sink after construction, and returns whatever was held for it, oldest
+  /// first, for the caller to deliver once it has released the SDK lock.
   ///
-  /// The held exposures are delivered here rather than on the next evaluation, because there may
-  /// not be one: the dedup history already counts them as reported, so re-evaluating the same
+  /// The held exposures are delivered on install rather than on the next evaluation, because there
+  /// may not be one: the dedup history already counts them as reported, so re-evaluating the same
   /// experiment for the same user reports nothing. Flushing is also what the reference SDK does —
   /// `setTrackingCallback` calls `fireDeferredTrackingCalls` immediately.
   ///
@@ -90,15 +105,10 @@ import Foundation
   /// The cache is dropped defensively. Today every evaluation calls `syncFromEvaluation`, which
   /// invalidates it anyway, so no test can tell the difference — but that makes the correctness of
   /// this setter depend on an unrelated method, which is not a property worth relying on.
-  func setTrackingClosure(_ closure: @escaping (Experiment, ExperimentResult) -> Void) {
+  func setTrackingClosure(_ closure: @escaping (Experiment, ExperimentResult) -> Void) -> [(Experiment, ExperimentResult)] {
     trackingClosureOverride = closure
     invalidateCache()
-
-    let held = deferredExposures
-    deferredExposures = [:]
-    for (experiment, result) in held.values {
-      closure(experiment, result)
-    }
+    return takeDeferredExposures()
   }
 
   /// Creates a new `EvalContext` from the current configuration and data.
