@@ -28,15 +28,4 @@ internal class ExperimentHelper {
             return false
         }
     }
-
-    /// Forgets every exposure, so a later evaluation reports again. Called when the SDK shuts
-    /// down, matching `destroy()` in the reference SDK.
-    func clear() {
-        queue.sync { trackedExperiments.removeAll() }
-    }
-
-    /// The number of exposures remembered. For tests that need to see the set actually released.
-    var trackedCount: Int {
-        queue.sync { trackedExperiments.count }
-    }
 }

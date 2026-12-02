@@ -37,8 +37,9 @@ import Foundation
     /// Registry that dispatches events to all registered plugins.
     public let pluginRegistry: PluginRegistry
     /// The SDK instance's exposure history, gating both the tracking closure and the registry.
-    /// Passed in by reference so it survives the context being rebuilt on every attribute change;
-    /// the default is a fresh one, which only suits a context with no SDK behind it.
+    /// Passed in by reference so it survives the context being rebuilt on every attribute change.
+    /// Required, with no default: a fresh one per context re-reports every exposure on every
+    /// evaluation, so each construction site has to say whose history it is.
     let experimentHelper: ExperimentHelper
 
     public var url: String?
@@ -51,7 +52,7 @@ import Foundation
          url: String? = nil,
          trackingClosure: @escaping (Experiment, ExperimentResult) -> Void,
          pluginRegistry: PluginRegistry = .empty,
-         experimentHelper: ExperimentHelper = ExperimentHelper()) {
+         experimentHelper: ExperimentHelper) {
         self.isEnabled = isEnabled
         self.stickyBucketAssignmentDocs = stickyBucketAssignmentDocs
         self.stickyBucketIdentifierAttributes = stickyBucketIdentifierAttributes

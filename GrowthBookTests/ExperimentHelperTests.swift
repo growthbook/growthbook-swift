@@ -61,19 +61,6 @@ final class ExperimentHelperTests: XCTestCase {
         XCTAssertFalse(b.isTracked(exp, result()),
                        "A second instance must report an exposure the first already saw")
     }
-
-    func testClearForgetsEverything() {
-        let helper = ExperimentHelper()
-        let exp = experiment(key: "exp")
-
-        XCTAssertFalse(helper.isTracked(exp, result()))
-        XCTAssertEqual(helper.trackedCount, 1)
-
-        helper.clear()
-
-        XCTAssertEqual(helper.trackedCount, 0)
-        XCTAssertFalse(helper.isTracked(exp, result()))
-    }
 }
 
 /// The same thing through the public API, where it actually bites.
@@ -115,6 +102,32 @@ final class ExperimentExposureScopeTests: XCTestCase {
 
         XCTAssertEqual(first, 1)
         XCTAssertEqual(second, 1, "The replacement SDK inherited the old instance's history")
+    }
+
+    /// close() shuts the plugins only; evaluations and the tracking callback carry on. Clearing
+    /// the history there re-sent the app's callback every exposure the instance had already seen.
+    func testAnEvaluationAfterCloseDoesNotReReport() {
+        var count = 0
+        let sdk = makeSDK { count += 1 }
+        _ = sdk.isOn(feature: "flag")
+        sdk.close()
+        _ = sdk.isOn(feature: "flag")
+
+        XCTAssertEqual(count, 1)
+    }
+
+    /// The legacy `Utils.initializeEvalContext` path builds a fresh evaluation context per call;
+    /// its history must still live as long as the `Context`, or every evaluation reports again.
+    func testTheLegacyContextPathDedupesAcrossEvaluations() {
+        var count = 0
+        let context = Context(apiHost: nil, streamingHost: nil, clientKey: nil, encryptionKey: nil, isEnabled: true,
+                              attributes: JSON(["id": "user-A"]), forcedVariations: nil, isQaMode: false,
+                              trackingClosure: { _, _ in count += 1 }, backgroundSync: false, savedGroups: nil)
+        let experiment = Experiment(key: "legacy-exp", variations: [0, 1])
+        for _ in 0..<3 {
+            _ = ExperimentEvaluator().evaluateExperiment(context: Utils.initializeEvalContext(context: context), experiment: experiment)
+        }
+        XCTAssertEqual(count, 1)
     }
 
     func testTwoLiveInstancesBothReport() {

@@ -603,15 +603,13 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func close() {
         let config = withLock { contextManager.getGlobalConfig() }
         config.pluginRegistry.close()
-        // Release the exposure history with everything else. Keeping it would only hold memory:
-        // the registry is shut for good, so nothing can be reported from this instance again.
-        config.experimentHelper.clear()
+        // The exposure history is deliberately kept. close() shuts the plugins only: evaluations
+        // and the tracking callback carry on, and clearing the history would re-send the app's
+        // callback every exposure this instance has already seen. It is released with the instance.
     }
 
     deinit {
-        let config = contextManager.getGlobalConfig()
-        config.pluginRegistry.close()
-        config.experimentHelper.clear()
+        contextManager.getGlobalConfig().pluginRegistry.close()
     }
 
     init(contextManager: ContextManager,

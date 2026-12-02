@@ -2,6 +2,10 @@ import Foundation
 
 /// Defines the GrowthBook context.
 @objc public class Context: NSObject {
+    /// The exposure history for evaluation contexts built from this `Context` by the legacy
+    /// `Utils.initializeEvalContext`: one per `Context`, so repeated evaluations through it dedupe
+    /// as they did with the old process-wide set, without one context silencing another.
+    let experimentHelper = ExperimentHelper()
     /// Your api host
     public let apiHost: String?
     /// Your streaming host

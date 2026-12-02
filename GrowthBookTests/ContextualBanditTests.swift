@@ -25,7 +25,7 @@ class ContextualBanditTests: XCTestCase {
             contextualBandits: contextualBandits
         )
         let userContext = UserContext(attributes: attributes, forcedVariations: forcedVariations)
-        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: isQaMode, trackingClosure: { _, _ in })
+        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: isQaMode, trackingClosure: { _, _ in }, experimentHelper: ExperimentHelper())
         return EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
     }
 
@@ -364,9 +364,9 @@ class ContextualBanditTests: XCTestCase {
             contextualBandits: twoLeafBandits()
         )
         let userContext = UserContext(attributes: JSON(["id": "bandit-tracking-user", "country": "CA"]))
-        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false) { experiment, result in
+        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false, trackingClosure: { experiment, result in
             tracked.append((experiment, result))
-        }
+        }, experimentHelper: ExperimentHelper())
         let context = EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
 
         _ = evaluate("my-feature", in: context)
