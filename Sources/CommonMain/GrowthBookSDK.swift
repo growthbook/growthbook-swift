@@ -310,10 +310,10 @@ protocol GrowthBookProtocol: AnyObject {
             stableSession: growthBookBuilderModel.stableSession,
             remoteEval: growthBookBuilderModel.remoteEval,
             trackingClosure: growthBookBuilderModel.trackingClosure,
+            hasTrackingSink: hasTrackingSink,
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
         )
-        globalConfig.hasTrackingSink = hasTrackingSink
 
         // TODO: extract parsePreloadedFeatures() and resolveInitialFeatures() helpers to
         // reduce the length of initializer() — tracked for a follow-up refactoring PR.

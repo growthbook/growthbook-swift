@@ -53,8 +53,8 @@ import Foundation
   /// exposure reported before the real sink arrives is handed to that no-op and marked delivered,
   /// and the sink that arrives later never hears about it. False only when the builder was given
   /// no callback; an empty closure counts as a sink. Internal, so the public shape of
-  /// `GlobalConfig` is unchanged.
-  var hasTrackingSink = true
+  /// `GlobalConfig` is unchanged: set through the internal initialiser, true otherwise.
+  let hasTrackingSink: Bool
   /// Sticky bucketing is enabled if stickyBucketService is available
   public let stickyBucketService: StickyBucketServiceProtocol?
   /// Plugins that receive experiment and feature evaluation events.
@@ -62,7 +62,7 @@ import Foundation
   /// Single registry instance shared across all evaluations.
   public let pluginRegistry: PluginRegistry
 
-  @nonobjc public init(apiHost: String?,
+  @nonobjc public convenience init(apiHost: String?,
     clientKey: String?,
     encryptionKey: String?,
     isEnabled: Bool,
@@ -73,6 +73,26 @@ import Foundation
     trackingClosure: @escaping (Experiment, ExperimentResult) -> Void,
     stickyBucketService: StickyBucketServiceProtocol? = nil,
     plugins: [GrowthBookPlugin] = []) {
+    self.init(apiHost: apiHost, clientKey: clientKey, encryptionKey: encryptionKey,
+              isEnabled: isEnabled, isQaMode: isQaMode, backgroundSync: backgroundSync,
+              stableSession: stableSession, remoteEval: remoteEval, trackingClosure: trackingClosure,
+              hasTrackingSink: true, stickyBucketService: stickyBucketService, plugins: plugins)
+  }
+
+  /// The designated initialiser. Internal, so `hasTrackingSink` stays out of the public shape.
+  init(apiHost: String?,
+    clientKey: String?,
+    encryptionKey: String?,
+    isEnabled: Bool,
+    isQaMode: Bool,
+    backgroundSync: Bool,
+    stableSession: Bool,
+    remoteEval: Bool,
+    trackingClosure: @escaping (Experiment, ExperimentResult) -> Void,
+    hasTrackingSink: Bool,
+    stickyBucketService: StickyBucketServiceProtocol?,
+    plugins: [GrowthBookPlugin]) {
+    self.hasTrackingSink = hasTrackingSink
     self.apiHost = apiHost
     self.clientKey = clientKey
     self.encryptionKey = encryptionKey
