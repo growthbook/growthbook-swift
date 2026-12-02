@@ -247,12 +247,15 @@ class FeaturesViewModel {
         timer.schedule(deadline: .now() + delay)
     }
 
-    /// Exponential backoff with jitter, capped. The jitter matters when many devices lose the same
-    /// host at once: without it they all retry in lockstep and arrive as one burst.
+    /// Exponential backoff with jitter, capped at `maxPollBackoff`. The jitter matters when many
+    /// devices lose the same host at once: without it they all retry in lockstep and arrive as one
+    /// burst. The base is capped at two thirds of the ceiling before the jitter (×1–1.5), so the
+    /// delay never exceeds the ceiling and devices stuck at it still spread out.
     static func backoffDelay(interval: TimeInterval, failures: Int) -> TimeInterval {
+        let maxJitter = 1.5
         let exponential = interval * pow(2, Double(max(0, failures - 1)))
-        let capped = min(exponential, maxPollBackoff)
-        return capped * Double.random(in: 1.0...1.5)
+        let base = min(exponential, maxPollBackoff / maxJitter)
+        return base * Double.random(in: 1.0...maxJitter)
     }
 
     /// Builds a stream handler and wires its callbacks, without opening it.

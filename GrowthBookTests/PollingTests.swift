@@ -582,9 +582,11 @@ class PollingTests: XCTestCase {
         let third = FeaturesViewModel.backoffDelay(interval: interval, failures: 3)
         XCTAssertGreaterThanOrEqual(third, interval * 4, "Each failure doubles the base delay")
 
-        // 10s doubled eleven times is far past the ceiling; the jitter is the only spread left.
-        let far = FeaturesViewModel.backoffDelay(interval: interval, failures: 12)
-        XCTAssertLessThanOrEqual(far, 300 * 1.5, "The delay is capped so a recovered host is noticed")
+        // 10s doubled eleven times is far past the ceiling. The ceiling is five minutes including
+        // the jitter, and devices stuck at it still spread out.
+        let far = (0..<40).map { _ in FeaturesViewModel.backoffDelay(interval: interval, failures: 12) }
+        XCTAssertLessThanOrEqual(far.max()!, 300, "The delay is capped at five minutes, jitter included")
+        XCTAssertGreaterThan(Set(far).count, 1, "Devices at the ceiling must not retry in lockstep")
 
         let samples = Set((0..<40).map { _ in FeaturesViewModel.backoffDelay(interval: interval, failures: 2) })
         XCTAssertGreaterThan(samples.count, 1, "Without jitter every client retries in lockstep")
