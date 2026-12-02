@@ -135,12 +135,22 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
                          completionHandler: @escaping (URLSession.ResponseDisposition) -> ()) {
 
         completionHandler(URLSession.ResponseDisposition.allow)
-        connectionStatus = .connected
         // The backoff is deliberately not reset here. A response only means the server answered,
         // not that the stream works: now that 5xx and 429 are retried, a server stuck on 503
         // answers every attempt, and resetting on each one pinned the delay at its first value —
         // one request every half-second for as long as the outage lasted. A 200 that closes
         // immediately loops the same way. The counter is reset where data actually arrives.
+        //
+        // Only a 200 is a stream that opened. A proxy answering 502, or an auth layer answering
+        // 401, also produces a response here, and reporting those as "connected" would tell a
+        // caller the stream is live when nothing will ever arrive on it. `EventSource` draws the
+        // same line: it raises `onerror` for those and `onopen` only for a stream it can read.
+        //
+        // `connectionStatus` follows the same line, so a rejected response's body — an error page
+        // from the proxy — never reaches the event parser, which only reads a connected stream.
+        let statusCode = (response as? HTTPURLResponse)?.statusCode
+        guard statusCode == 200 else { return }
+        connectionStatus = .connected
         mainQueue.async { [weak self] in self?.onConnect?() }
     }
 
@@ -170,6 +180,10 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
         // No attempt limit. A budget that runs out ends streaming for the life of the instance, so
         // a few minutes offline left features frozen until the app was relaunched. Retrying stops
         // only where it is asked to: `disconnect()` or a cancelled task, both handled above.
+        // The stream that was open is not any more. Left at `.connected`, the status would claim a
+        // live stream through the whole backoff, or for good once reconnecting stops.
+        connectionStatus = reconnect ? .connecting : .disconnected
+
         if reconnect {
             let delay = jitteredDelay(for: retryCount)
             retryCount += 1

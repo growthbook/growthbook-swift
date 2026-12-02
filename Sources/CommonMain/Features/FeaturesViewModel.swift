@@ -27,6 +27,13 @@ extension FeaturesFlowDelegate {
     func performLocked(_ body: () -> Void) { body() }
 }
 
+/// Performs one refresh and reports its outcome.
+///
+/// The loop is handed this rather than a URL so that what a round *is* stays with the SDK, next to
+/// the same decision `refreshCache()` makes. A remote-eval client refreshes by posting its
+/// attributes to a different endpoint, and a loop that built its own request went to the wrong one.
+typealias PollRound = (@escaping (SDKError?) -> Void) -> Void
+
 /// View Model for Features
 class FeaturesViewModel {
     weak var delegate: FeaturesFlowDelegate?
@@ -36,6 +43,9 @@ class FeaturesViewModel {
     let manager: CachingLayer
     internal var sseHandler: SSEHandler?
     private let ttlSeconds: Int
+    /// Guarded by `ttlLock`. Written from the network callbacks, which arrive on the session's
+    /// delegate queue, and read from whatever thread called in — `refreshCache()` holds the SDK
+    /// lock while it does so, but the callbacks do not, so the SDK lock does not cover this.
     private var expiresAt: TimeInterval?
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
@@ -46,6 +56,27 @@ class FeaturesViewModel {
     /// Completions of superseded remote-eval requests, waiting for the newest one to settle.
     /// Read and written only inside `delegate.performLocked`.
     private var supersededRemoteEvalCompletions: [(SDKError?) -> Void] = []
+    private let ttlLock = NSLock()
+
+    /// Guards the polling state below, which is read from the caller's thread and written from the
+    /// timer's queue. A leaf lock: it is never held across a fetch or a delegate call.
+    private let pollLock = NSLock()
+    /// Readable internally so a test can hand `scheduleNextPoll` the loop it belongs to.
+    private(set) var pollTimer: DispatchSourceTimer?
+    /// The loop the caller asked for with `startPolling`, kept while an open stream has it paused so
+    /// it can come back when the stream drops. Cleared only by `stopPolling()`.
+    private var pollRequest: (interval: TimeInterval, round: PollRound)?
+    /// Whether the stream is open right now: set by its `onConnect` (a 200), cleared by any
+    /// `onDisconnect`. `sseHandler` existing says nothing about this — it is built once and kept.
+    private var streamOpen = false
+    /// Consecutive failed rounds, used to grow the backoff. Reset by the first success.
+    /// Readable internally so a test can assert the reset without waiting out a real backoff.
+    private(set) var pollFailures = 0
+    private let pollQueue = DispatchQueue(label: "com.growthbook.polling", qos: .utility)
+
+    /// Ceiling for the error backoff. Past this the interval stops growing, so a host that is down
+    /// for an hour still gets one attempt every five minutes rather than one a day.
+    private static let maxPollBackoff: TimeInterval = 300
     
     init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil) {
         self.delegate = delegate
@@ -62,44 +93,215 @@ class FeaturesViewModel {
     
     
     private func isCacheExpired() -> Bool {
+        ttlLock.lock(); defer { ttlLock.unlock() }
         guard let expiresAt = expiresAt else {
             return true
         }
         return Date().timeIntervalSince1970 >= expiresAt
     }
-    
+
     private func refreshExpiresAt() {
+        ttlLock.lock(); defer { ttlLock.unlock() }
         expiresAt = Date().timeIntervalSince1970 + Double(ttlSeconds)
     }
     
-    func connectBackgroundSync(sseUrl: String) {
-        guard let url = URL(string: sseUrl) else { return }
-        
-        // Disconnect existing connection if any
-        sseHandler?.disconnect()
-        
+    /// Whether a poll loop is currently scheduled. False while an open stream has it paused.
+    var isPolling: Bool {
+        pollLock.lock(); defer { pollLock.unlock() }
+        return pollTimer != nil
+    }
+
+    /// Whether the stream is open right now.
+    var isStreamOpen: Bool {
+        pollLock.lock(); defer { pollLock.unlock() }
+        return streamOpen
+    }
+
+    /// Starts periodic refreshes every `interval` seconds.
+    ///
+    /// Polling is the fallback for when the stream is not open — a proxy or firewall that blocks SSE
+    /// leaves a `backgroundSync` client with no updates at all, and nothing reports that. The two
+    /// never run together: both hit the same endpoint, and the stream is the cheaper one. So the
+    /// request is held while a stream is open, and the loop runs whenever it is not: an opening
+    /// stream pauses it, and a stream that drops — for good or only until its next reconnect —
+    /// resumes it.
+    ///
+    /// Each round bypasses the TTL cache. `fetchFeatures` skips the network entirely while the cache
+    /// is fresh, so an interval shorter than `ttlSeconds` would otherwise issue no requests at all.
+    ///
+    /// - Returns: whether a loop started now. False when one is already running, or when the stream
+    ///   is open — in which case the request is kept and the loop starts if the stream drops.
+    @discardableResult
+    func startPolling(interval: TimeInterval, round: @escaping PollRound) -> Bool {
+        guard interval > 0 else { return false }
+
+        pollLock.lock()
+        guard pollTimer == nil else {
+            pollLock.unlock()
+            return false
+        }
+        pollRequest = (interval, round)
+        // Held, not refused outright: `onConnect` fires once, so a loop asked for after the stream
+        // opened would otherwise run alongside it for the rest of the session.
+        guard !streamOpen else {
+            pollLock.unlock()
+            return false
+        }
+        let timer = makePollTimerLocked(interval: interval, round: round)
+        pollLock.unlock()
+
+        timer.resume()
+        return true
+    }
+
+    /// Stops the poll loop and forgets the request, so a stream dropping later does not bring it
+    /// back. Safe to call when not polling.
+    func stopPolling() {
+        pollLock.lock()
+        pollRequest = nil
+        let timer = pausePollingLocked()
+        pollLock.unlock()
+        timer?.cancel()
+    }
+
+    /// The stream opened: pause the loop, but keep the request for when it drops.
+    func streamDidOpen() {
+        pollLock.lock()
+        streamOpen = true
+        let timer = pausePollingLocked()
+        pollLock.unlock()
+        timer?.cancel()
+    }
+
+    /// The stream is not open any more. Resumes a requested loop whether or not the stream intends to
+    /// reconnect: a blocked stream retries indefinitely and never delivers, so waiting for it to give
+    /// up would mean never polling — the outage this feature exists for. A drop the stream recovers
+    /// from quickly costs nothing, since the first tick is a full interval out and the reconnect
+    /// pauses the loop again before it fires.
+    ///
+    /// - Parameter deliberate: the stream was cancelled by us — replaced or torn down — rather than
+    ///   lost. That says nothing about the network, so it does not resume polling.
+    func streamDidClose(deliberate: Bool) {
+        pollLock.lock()
+        streamOpen = false
+        var timer: DispatchSourceTimer?
+        if !deliberate, pollTimer == nil, let request = pollRequest {
+            timer = makePollTimerLocked(interval: request.interval, round: request.round)
+        }
+        pollLock.unlock()
+        timer?.resume()
+    }
+
+    /// Creates and arms a loop; the caller resumes it after releasing `pollLock`.
+    private func makePollTimerLocked(interval: TimeInterval, round: @escaping PollRound) -> DispatchSourceTimer {
+        pollFailures = 0
+        let timer = DispatchSource.makeTimerSource(queue: pollQueue)
+        pollTimer = timer
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let timer else { return }
+            self?.pollOnce(timer: timer, interval: interval, round: round)
+        }
+        // One-shot, rearmed from each round's completion rather than repeating on a fixed cadence.
+        // A repeating timer fires whether or not the previous round has finished: on a slow network
+        // — the request timeout is 60s by default — rounds overlap and requests pile up, and every
+        // one of them that fails bumps `pollFailures` on its own, so the backoff jumps several
+        // steps at once for what is really a single outage. The reference SDK chains the same way.
+        //
+        // The first tick is one interval out, not immediate: init has already fetched, so firing
+        // now would double the request every time polling is (re)started on foreground.
+        timer.schedule(deadline: .now() + interval)
+        return timer
+    }
+
+    /// Detaches the current loop; the caller cancels it after releasing `pollLock`.
+    private func pausePollingLocked() -> DispatchSourceTimer? {
+        let timer = pollTimer
+        pollTimer = nil
+        pollFailures = 0
+        return timer
+    }
+
+    private func pollOnce(timer: DispatchSourceTimer, interval: TimeInterval, round: @escaping PollRound) {
+        round { [weak self] error in
+            self?.scheduleNextPoll(timer: timer, interval: interval, failed: error != nil)
+        }
+    }
+
+    /// Arms the next round from the completion of the one that just finished.
+    ///
+    /// Every path through `fetchFeatures` reports a result — `prepareFeaturesData` calls the
+    /// completion from a `defer` — so the chain cannot stall on a round that quietly returns.
+    ///
+    /// `timer` is the loop the round belonged to. Only that loop is rearmed: after a stop and a
+    /// restart mid-round (background, then foreground), the old round's completion would otherwise
+    /// land on the new loop — a failure there gave it a backoff it never earned.
+    func scheduleNextPoll(timer: DispatchSourceTimer, interval: TimeInterval, failed: Bool) {
+        pollLock.lock()
+        // A cancelled or replaced loop must not rearm, or stopPolling() would leave a timer behind.
+        guard pollTimer === timer else { pollLock.unlock(); return }
+        pollFailures = failed ? pollFailures + 1 : 0
+        let delay = pollFailures > 0
+            ? Self.backoffDelay(interval: interval, failures: pollFailures)
+            : interval
+        pollLock.unlock()
+        timer.schedule(deadline: .now() + delay)
+    }
+
+    /// Exponential backoff with jitter, capped. The jitter matters when many devices lose the same
+    /// host at once: without it they all retry in lockstep and arrive as one burst.
+    static func backoffDelay(interval: TimeInterval, failures: Int) -> TimeInterval {
+        let exponential = interval * pow(2, Double(max(0, failures - 1)))
+        let capped = min(exponential, maxPollBackoff)
+        return capped * Double.random(in: 1.0...1.5)
+    }
+
+    /// Builds a stream handler and wires its callbacks, without opening it.
+    ///
+    /// Separate from `connectBackgroundSync` so the wiring can be driven in a test: the callbacks
+    /// are what matters here, and reaching them through `connect()` would mean a unit test opening
+    /// a real connection to whatever host it was configured with.
+    func makeStreamingHandler(url: URL) -> SSEHandler {
         let streamingUpdate = SSEHandler(url: url)
-        sseHandler = streamingUpdate
-        
+
         streamingUpdate.addEventListener(event: "features") { [weak self] id, event, data in
             guard let data = data, !data.isEmpty,
                   let jsonData = data.data(using: .utf8) else { return }
             self?.prepareFeaturesData(data: jsonData)
         }
-        streamingUpdate.connect()
-        
-        // The handler owns reconnecting, so there is nothing to do while it still intends to come
+        // Polling is paused once the stream is confirmed open, not when it is constructed. A
+        // stream a proxy silently drops is exactly the case polling exists for, and constructing
+        // one says nothing about whether it will ever deliver. The reference SDK retires its
+        // poller from the same point, `onopen`.
+        streamingUpdate.onConnect { [weak self] in
+            self?.streamDidOpen()
+        }
+
+        // Any drop hands back to polling, if it was asked for (see `streamDidClose`). Beyond that
+        // the handler owns reconnecting, so there is nothing to do while it still intends to come
         // back. Once it gives up, streaming is over for this instance and nothing else reports it,
         // which would otherwise leave features silently frozen — so log that much. A cancelled task
-        // is our own `disconnect()` above (or in deinit) and is not a failure.
-        streamingUpdate.onDisconnect { statusCode, willReconnect, error in
-            guard willReconnect != true else { return }
+        // is our own `disconnect()` (or deinit) and is not a failure.
+        streamingUpdate.onDisconnect { [weak self] statusCode, willReconnect, error in
             let cancelled = error?.domain == NSURLErrorDomain && error?.code == NSURLErrorCancelled
-            guard !cancelled else { return }
+            self?.streamDidClose(deliberate: cancelled)
+
+            guard willReconnect != true, !cancelled else { return }
 
             let reason = error?.localizedDescription ?? statusCode.map { "HTTP \($0)" } ?? "unknown reason"
             logger.error("Streaming stopped and will not reconnect: \(reason)")
         }
+        return streamingUpdate
+    }
+
+    func connectBackgroundSync(sseUrl: String) {
+        guard let url = URL(string: sseUrl) else { return }
+
+        // Disconnect existing connection if any
+        sseHandler?.disconnect()
+
+        let streamingUpdate = makeStreamingHandler(url: url)
+        sseHandler = streamingUpdate
+        streamingUpdate.connect()
     }
     
     deinit {

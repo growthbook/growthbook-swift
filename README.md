@@ -430,6 +430,41 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>
     .initializer()
 ```
 
+## Polling
+
+Streaming is the cheaper way to stay current, but it is not always available: a proxy or firewall
+that blocks SSE leaves a `backgroundSync` client with no updates at all, and nothing reports that.
+Polling refreshes on a timer instead.
+
+```swift
+var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <API_HOST>, clientKey: <CLIENT_KEY>, attributes: <[String: Any]>, trackingCallback: { experiment, result in
+    }, refreshHandler: { error in
+    })
+    .setPollingInterval(seconds: 300)
+    .initializer()
+
+sdkInstance.startPolling()   // when the app becomes active
+sdkInstance.stopPolling()    // when it goes to the background
+```
+
+Nothing starts on its own — tie `startPolling()` / `stopPolling()` to the app lifecycle so the timer
+does not spend battery on requests the system will suspend anyway.
+
+Notes:
+
+- Enabling both is safe: polling runs only while the stream is not open. Both refresh from the
+  same endpoint and the stream is the cheaper of the two, so a stream that opens (HTTP 200) pauses
+  the loop, and one that drops resumes it — whether the stream has given up or is only waiting to
+  reconnect, since a stream blocked by a proxy retries indefinitely and never delivers.
+  `stopPolling()` ends both.
+- `startPolling()` returns `false` when no interval was configured or a loop is already running,
+  and also while the stream is open. In that last case the request is kept: polling starts by
+  itself if the stream drops, and `isPolling` reports whether the loop is running right now.
+- Each round ignores `ttlSeconds`. `refreshCache()` skips the network while the cache is fresh, so
+  an interval shorter than the TTL would otherwise issue no requests at all.
+- A failing host is backed off exponentially with jitter, capped at five minutes, so a recovered
+  host is still noticed and many devices that fail together do not return as one burst.
+
 ## Remote Evaluation
 
 This mode brings the security benefits of a backend SDK to the front end by evaluating feature flags exclusively on a private server. Using Remote Evaluation ensures that any sensitive information within targeting rules or unused feature variations are never seen by the client. Note that Remote Evaluation should not be used in a backend context.

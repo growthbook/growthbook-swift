@@ -159,6 +159,41 @@ final class SSEHandlerReconnectTests: XCTestCase {
                            didReceive: Data(text.utf8))
     }
 
+    /// Only a 200 opens the stream. A 401 or a proxy's 502 is an answer, not a stream, and the
+    /// error page it carries must not be read as events.
+    func testARejectedResponseDoesNotMarkTheStreamConnected() {
+        var received = false
+        handler.addEventListener(event: "features") { _, _, _ in received = true }
+
+        for statusCode in [401, 502] {
+            handler.connectionStatus = .connecting
+            deliverResponse(statusCode: statusCode, to: handler)
+            XCTAssertEqual(handler.connectionStatus, .connecting, "HTTP \(statusCode) is not an open stream")
+
+            deliver("event: features\ndata: {}\n\n", to: handler)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertFalse(received, "A rejected response's body reached the event listeners")
+
+        deliverResponse(statusCode: 200, to: handler)
+        XCTAssertEqual(handler.connectionStatus, .connected)
+        handler.disconnect()
+    }
+
+    /// A stream that ended is not connected, whether or not it is coming back.
+    func testAFinishedStreamIsNoLongerConnected() {
+        handler.onDisconnect { _, _, _ in }
+
+        deliverResponse(statusCode: 200, to: handler)
+        handler.handleStreamCompletion(statusCode: 200, error: nil)
+        XCTAssertEqual(handler.connectionStatus, .connecting, "Waiting out the backoff, not connected")
+
+        deliverResponse(statusCode: 200, to: handler)
+        handler.handleStreamCompletion(statusCode: 401, error: nil)
+        XCTAssertEqual(handler.connectionStatus, .disconnected, "A terminal status ends it")
+        handler.disconnect()
+    }
+
     /// A server stuck on 503 answers every attempt. Resetting on the answer pinned the delay at
     /// its first value, so the retry that is meant to back off ran about once a second for as long
     /// as the outage lasted.
