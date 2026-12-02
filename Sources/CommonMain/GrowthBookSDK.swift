@@ -1087,18 +1087,27 @@ protocol GrowthBookProtocol: AnyObject {
     private func fetchRemoteEval(force: Bool) {
         withLock {
             let globalConfig = contextManager.getGlobalConfig()
-            let evalData = contextManager.getEvaluationData()
             if !globalConfig.remoteEval { return }
             if force && globalConfig.stableSession && sessionEstablished {
                 logger.debug("stableSession: remote evaluation not refreshed — session features already established")
                 return
             }
-            let forcedFeaturesArray = convertForcedFeaturesToArray(evalData.forcedFeatureValues)
-            let forcedFeaturesJson = JSON(forcedFeaturesArray ?? [])
-
-            let payload = RemoteEvalParams(attributes: evalData.evaluationAttributes, forcedFeatures: forcedFeaturesJson, forcedVariations: evalData.forcedVariations)
-            featureVM.fetchFeatures(apiUrl: contextManager.getRemoteEvalUrl(), remoteEval: globalConfig.remoteEval, payload: payload, force: force)
+            featureVM.fetchFeatures(apiUrl: contextManager.getRemoteEvalUrl(), remoteEval: globalConfig.remoteEval,
+                                    payload: makeRemoteEvalPayload(), force: force)
         }
+    }
+
+    /// The remote-eval request body for the current inputs. Must be called under the lock.
+    private func makeRemoteEvalPayload() -> RemoteEvalParams {
+        let evalData = contextManager.getEvaluationData()
+        let forcedFeaturesArray = convertForcedFeaturesToArray(evalData.forcedFeatureValues)
+        return RemoteEvalParams(attributes: evalData.evaluationAttributes,
+                                forcedFeatures: JSON(forcedFeaturesArray ?? []),
+                                forcedVariations: evalData.forcedVariations)
+    }
+
+    func currentRemoteEvalPayload() -> RemoteEvalParams? {
+        withLock { makeRemoteEvalPayload() }
     }
 
     /// The feature method takes a single string argument, which is the unique identifier for the feature and returns a FeatureResult object.

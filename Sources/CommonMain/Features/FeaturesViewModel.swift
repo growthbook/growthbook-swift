@@ -17,6 +17,9 @@ protocol FeaturesFlowDelegate: AnyObject {
     /// Runs `body` under the lock that guards the delegate's state, so a check and the update it
     /// guards can't interleave with other updates.
     func performLocked(_ body: () -> Void)
+    /// The remote-eval request body for the inputs as they are now, or nil to resend the one the
+    /// round started with. A retry asks for it, so it never resends inputs that changed meanwhile.
+    func currentRemoteEvalPayload() -> RemoteEvalParams?
 }
 
 extension FeaturesFlowDelegate {
@@ -25,6 +28,7 @@ extension FeaturesFlowDelegate {
     /// Default no-op: only GrowthBookSDK owns saved-group state.
     func savedGroupsCleared(isRemote: Bool) {}
     func performLocked(_ body: () -> Void) { body() }
+    func currentRemoteEvalPayload() -> RemoteEvalParams? { nil }
 }
 
 /// View Model for Features
@@ -243,10 +247,11 @@ class FeaturesViewModel {
     }
 
     /// One remote-eval round: the request, then retries with the same backoff and attempt limit
-    /// as the GET path. Every attempt resends the payload the round started with. That payload is
-    /// still current for as long as the round is the newest, because any change to the inputs
-    /// starts a new round; once a newer round exists, this one is abandoned rather than retried
-    /// with stale inputs.
+    /// as the GET path. Each retry sends the inputs as they are *now* (`currentRemoteEvalPayload`),
+    /// not the ones the round started with: not every input change starts a new round, and a retry
+    /// scheduled for user A that resent A's attributes after B signed in would apply and cache A's
+    /// evaluation for B. A round superseded by a newer one is abandoned; if it had already failed,
+    /// that failure is reported, so an app that keeps refreshing while offline still hears of it.
     private func doFetchRemoteEval(apiUrl: String, payload: RemoteEvalParams?, request: Int, attempt: Int, delay: TimeInterval) {
         dataSource.fetchRemoteEval(apiUrl: apiUrl, params: payload) { [weak self] result in
             guard let self else { return }
@@ -261,8 +266,16 @@ class FeaturesViewModel {
                 if attempt < self.maxRetryAttempts, Self.isRetryable(error) {
                     logger.info("GrowthBook: remote evaluation failed, retrying in \(Int(delay))s (attempt \(attempt + 1)/\(self.maxRetryAttempts))")
                     DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, self.isCurrentRemoteEval(request) else { return }
-                        self.doFetchRemoteEval(apiUrl: apiUrl, payload: payload, request: request,
+                        guard let self else { return }
+                        guard self.isCurrentRemoteEval(request) else {
+                            // Abandoned after a failure. The newer round may be abandoned in turn
+                            // (offline, refreshing faster than the backoff), so report this one
+                            // rather than leave every round silent.
+                            self.reportRemoteEvalFailure(error)
+                            return
+                        }
+                        let currentPayload = self.delegate?.currentRemoteEvalPayload() ?? payload
+                        self.doFetchRemoteEval(apiUrl: apiUrl, payload: currentPayload, request: request,
                                                attempt: attempt + 1, delay: min(delay * 2, Self.maxRetryDelay))
                     }
                 } else {
@@ -271,12 +284,16 @@ class FeaturesViewModel {
                     // Unlike the GET path, the cache is not re-read: it holds the last successful
                     // evaluation, which after an attribute change was made for the old inputs —
                     // possibly the previous user. The in-memory state stays as it is.
-                    let sdkError: SDKError = .failedToFetchData(error)
-                    self.delegate?.featuresFetchFailed(error: sdkError, isRemote: true)
-                    self.delegate?.featuresUpdateIsComplete(error: sdkError, isRemote: true)
+                    self.reportRemoteEvalFailure(error)
                 }
             }
         }
+    }
+
+    private func reportRemoteEvalFailure(_ error: Error) {
+        let sdkError: SDKError = .failedToFetchData(error)
+        delegate?.featuresFetchFailed(error: sdkError, isRemote: true)
+        delegate?.featuresUpdateIsComplete(error: sdkError, isRemote: true)
     }
 
     /// Whether repeating a failed fetch has any chance of succeeding.
