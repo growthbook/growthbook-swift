@@ -198,8 +198,9 @@ class FeaturesViewModel {
     }
     
     
-    private static let initialRetryDelay: TimeInterval = 1.0
     private static let maxRetryDelay: TimeInterval = 60.0
+    // Internal so tests can shorten the backoff instead of waiting on it
+    var initialRetryDelay: TimeInterval = 1.0
     // Internal so tests can set to 0 to skip retry delays
     var maxRetryAttempts: Int = 5
 
@@ -227,26 +228,54 @@ class FeaturesViewModel {
                 latestRemoteEvalRequest += 1
                 request = latestRemoteEvalRequest
             }
-            dataSource.fetchRemoteEval(apiUrl: apiUrl, params: payload) { [request] result in
-                // Replies can arrive out of order; only the newest request's inputs are current.
-                // Only the check runs under the lock, so evaluations on other threads don't wait
-                // for the reply to be decoded and cached. A superseded reply is dropped silently:
-                // reporting it would tell refreshHandler about a refresh that applied nothing.
-                var isCurrent = false
-                self.performLocked { isCurrent = request == self.latestRemoteEvalRequest }
-                guard isCurrent else { return }
-                switch result {
-                case .success(let data):
-                    self.prepareFeaturesData(data: data)
-                case .failure(let error):
-                    logger.error("Failed get features: \(error.localizedDescription)")
-                    let error: SDKError = .failedToLoadData
-                    self.delegate?.featuresFetchFailed(error: error, isRemote: true)
-                    self.delegate?.featuresUpdateIsComplete(error: error, isRemote: true)
+            doFetchRemoteEval(apiUrl: apiUrl, payload: payload, request: request, attempt: 0, delay: initialRetryDelay)
+        } else {
+            doFetchFeatures(apiUrl: apiUrl, attempt: 0, delay: initialRetryDelay)
+        }
+    }
+
+    /// Whether `request` is still the newest remote-eval request. Only the check runs under the
+    /// lock, so evaluations on other threads don't wait for a reply to be decoded and cached.
+    private func isCurrentRemoteEval(_ request: Int) -> Bool {
+        var isCurrent = false
+        performLocked { isCurrent = request == latestRemoteEvalRequest }
+        return isCurrent
+    }
+
+    /// One remote-eval round: the request, then retries with the same backoff and attempt limit
+    /// as the GET path. Every attempt resends the payload the round started with. That payload is
+    /// still current for as long as the round is the newest, because any change to the inputs
+    /// starts a new round; once a newer round exists, this one is abandoned rather than retried
+    /// with stale inputs.
+    private func doFetchRemoteEval(apiUrl: String, payload: RemoteEvalParams?, request: Int, attempt: Int, delay: TimeInterval) {
+        dataSource.fetchRemoteEval(apiUrl: apiUrl, params: payload) { [weak self] result in
+            guard let self else { return }
+            // Replies can arrive out of order; only the newest request's inputs are current. A
+            // superseded reply is dropped silently: reporting it would tell refreshHandler about a
+            // refresh that applied nothing.
+            guard self.isCurrentRemoteEval(request) else { return }
+            switch result {
+            case .success(let data):
+                self.prepareFeaturesData(data: data)
+            case .failure(let error):
+                if attempt < self.maxRetryAttempts, Self.isRetryable(error) {
+                    logger.info("GrowthBook: remote evaluation failed, retrying in \(Int(delay))s (attempt \(attempt + 1)/\(self.maxRetryAttempts))")
+                    DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.isCurrentRemoteEval(request) else { return }
+                        self.doFetchRemoteEval(apiUrl: apiUrl, payload: payload, request: request,
+                                               attempt: attempt + 1, delay: min(delay * 2, Self.maxRetryDelay))
+                    }
+                } else {
+                    let cause = Self.isRetryable(error) ? "after \(self.maxRetryAttempts) retries" : "without retrying, the failure is permanent"
+                    logger.error("Failed to evaluate features remotely \(cause): \(error.localizedDescription)")
+                    // Unlike the GET path, the cache is not re-read: it holds the last successful
+                    // evaluation, which after an attribute change was made for the old inputs —
+                    // possibly the previous user. The in-memory state stays as it is.
+                    let sdkError: SDKError = .failedToFetchData(error)
+                    self.delegate?.featuresFetchFailed(error: sdkError, isRemote: true)
+                    self.delegate?.featuresUpdateIsComplete(error: sdkError, isRemote: true)
                 }
             }
-        } else {
-            doFetchFeatures(apiUrl: apiUrl, attempt: 0, delay: Self.initialRetryDelay)
         }
     }
 
