@@ -150,6 +150,59 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         XCTAssertEqual(forSecond, [1], "only the new assignment, not the stale one after it")
     }
 
+    /// The replay compares assignments by value. Every evaluation stores a new result object, so a
+    /// feature re-read with the same assignment between `subscribe` and its replay used to make the
+    /// replay drop that entry as "superseded".
+    func testAnUnchangedReEvaluationDuringTheReplayIsStillHandedOver() throws {
+        let first = "same-1-\(UUID().uuidString)", second = "same-2-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: first)
+        try setFeatures(sdk, "{\(experimentFeature("f1", first)),\(experimentFeature("f2", second))}")
+        evaluate(sdk, "f1")
+        evaluate(sdk, "f2")
+
+        var seen: [String] = []
+        sdk.subscribe { experiment, _ in
+            seen.append(experiment.key)
+            // Re-reads f2 with the same assignment before its replay entry is reached.
+            if experiment.key == first { _ = sdk.getFeatureValue(feature: "f2", default: JSON("none")) }
+        }
+
+        XCTAssertEqual(Set(seen), [first, second], "the same assignment re-evaluated is still in force")
+    }
+
+    /// An experiment whose rule left its feature is not replayed, nor one whose feature is forced.
+    func testAnExperimentNoLongerRunOrForcedAwayIsNotReplayed() throws {
+        let removed = "rule-gone-\(UUID().uuidString)", forced = "forced-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: removed)
+        try setFeatures(sdk, "{\(experimentFeature("f1", removed)),\(experimentFeature("f2", forced))}")
+        evaluate(sdk, "f1")
+        evaluate(sdk, "f2")
+
+        try setFeatures(sdk, #"{"f1":{"defaultValue":"off"},"#  + experimentFeature("f2", forced) + "}")
+        sdk.setForcedFeatures(forcedFeatures: ["f2": "pinned"])
+        var seen: [String] = []
+        sdk.subscribe { experiment, _ in seen.append(experiment.key) }
+
+        XCTAssertEqual(seen, [])
+    }
+
+    /// `clearSubscriptions()` also stops a notification that was queued before it. Reading every
+    /// feature in one call queues one notification per experiment; the first subscriber call
+    /// clears, and the rest must not arrive.
+    func testClearingSubscriptionsStopsNotificationsAlreadyQueued() throws {
+        let sdk = makeSDK(experimentKey: "unused-\(UUID().uuidString)")
+        try setFeatures(sdk, "{\(experimentFeature("f1", "queued-1-\(UUID().uuidString)")),\(experimentFeature("f2", "queued-2-\(UUID().uuidString)"))}")
+        var calls = 0
+        sdk.subscribe { _, _ in
+            calls += 1
+            sdk.clearSubscriptions()
+        }
+
+        _ = sdk.getAllFeatureResults()
+
+        XCTAssertEqual(calls, 1, "the second queued notification went to a cleared subscriber")
+    }
+
     // MARK: - Subscribers run outside the SDK lock
 
     /// Subscribers are called after the SDK lock is released. One that waits on a thread which is

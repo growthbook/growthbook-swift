@@ -518,6 +518,9 @@ protocol GrowthBookProtocol: AnyObject {
 @objc public class GrowthBookSDK: NSObject, FeaturesFlowDelegate {
     var refreshHandler: CacheRefreshHandler?
     private var subscriptions: [ExperimentRunCallback] = []
+    /// Bumped by `clearSubscriptions()`, so a notification queued before it — which holds its own
+    /// copy of the subscriber list — is dropped rather than delivered to a cleared subscriber.
+    private var subscriptionEpoch = 0
     /// The latest assignment seen per experiment key: what to compare against, and what to hand a
     /// subscriber that arrives after the fact.
     ///
@@ -892,17 +895,31 @@ protocol GrowthBookProtocol: AnyObject {
             let previous = lastAssignments[experiment.key]?.result
             lastAssignments[experiment.key] = (experiment, result)
 
-            // A different hash value is a different user, so the assignment is new to them even
-            // when the variation is the same. The JS SDK compares participation and variation only.
-            let changed = previous == nil
-                || previous!.inExperiment != result.inExperiment
-                || previous!.variationId != result.variationId
-                || previous!.valueHash != result.valueHash
+            let changed = previous.map { !Self.isSameAssignment($0, result) } ?? true
             guard changed, !subscriptions.isEmpty else { return }
 
             let subscribers = subscriptions
-            notifySubscribers { subscribers.forEach { $0(experiment, result) } }
+            let epoch = subscriptionEpoch
+            notifySubscribers { [weak self] in
+                // Delivered after the lock is released, so deliveries from two threads can arrive
+                // in either order. One that is no longer the current assignment by now has been
+                // superseded, and the newer one is delivered too — handing this one over afterwards
+                // would leave the subscriber on an assignment the user no longer has.
+                guard let self, self.withLock({
+                    self.subscriptionEpoch == epoch
+                        && self.lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, result) } == true
+                }) else { return }
+                subscribers.forEach { $0(experiment, result) }
+            }
         }
+    }
+
+    /// Whether two results are the same assignment for subscribers: the same participation and
+    /// variation for the same user. A different hash value is a different user, so the assignment
+    /// is new to them even when the variation matches; the JS SDK compares participation and
+    /// variation only. Results are compared by value — every evaluation builds a new object.
+    private static func isSameAssignment(_ a: ExperimentResult, _ b: ExperimentResult) -> Bool {
+        a.inExperiment == b.inExperiment && a.variationId == b.variationId && a.valueHash == b.valueHash
     }
 
     /// Subscribes to experiment assignments, and hands over the ones already in force.
@@ -933,7 +950,9 @@ protocol GrowthBookProtocol: AnyObject {
                     // A subscriber that reads a feature from its callback can change an assignment
                     // further down this list, and it hears the new one as it happens. Handing it
                     // the snapshot's older one afterwards would report a stale assignment.
-                    guard let self, self.withLock({ self.lastAssignments[experiment.key]?.result === assignment }) else { continue }
+                    guard let self, self.withLock({
+                        self.lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, assignment) } == true
+                    }) else { continue }
                     result(experiment, assignment)
                 }
             }
@@ -944,15 +963,26 @@ protocol GrowthBookProtocol: AnyObject {
     /// to the user it was made for — after `setAttributes` switches user, the previous user's would
     /// otherwise be replayed — and to a feature still in the payload. Entries that no longer apply
     /// are dropped. Must be called under the lock.
+    ///
+    /// Also dropped: an experiment whose rule is gone from its feature, and one whose feature is now
+    /// forced (`setForcedFeatures`), since neither can be the user's assignment any more. Not
+    /// detected without re-evaluating: a rule whose condition stopped matching after an unrelated
+    /// attribute changed, or changed weights — the next read of the feature reports the change.
     private func assignmentsInForce() -> [(Experiment, ExperimentResult)] {
-        let features = contextManager.getEvaluationData().features
+        let evalData = contextManager.getEvaluationData()
+        let features = evalData.features
+        let forced = evalData.forcedFeatureValues?.dictionaryValue ?? [:]
         let attributes = contextManager.getEvalContext().userContext.attributes
         var inForce: [(Experiment, ExperimentResult)] = []
         for key in lastAssignments.keys.sorted() {
             guard let (experiment, result) = lastAssignments[key] else { continue }
-            if let featureId = result.featureId, features[featureId] == nil {
-                lastAssignments[key] = nil   // the feature left the payload
-                continue
+            if let featureId = result.featureId {
+                guard let feature = features[featureId],
+                      feature.rules?.contains(where: { $0.variations != nil && ($0.key ?? featureId) == key }) == true else {
+                    lastAssignments[key] = nil   // the feature, or its experiment rule, left the payload
+                    continue
+                }
+                guard forced[featureId] == nil else { continue }   // overridden for now, not forgotten
             }
             let currentValue = Utils.hashableValue(attributes[result.hashAttribute ?? "id"]) ?? ""
             guard currentValue == (result.valueHash ?? "") else { continue }   // another user's
@@ -963,7 +993,11 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Remove all experiment callback functions.
     @objc public func clearSubscriptions() {
-        withLock {self.subscriptions.removeAll()}
+        withLock {
+            self.subscriptions.removeAll()
+            // Notifications already queued carry their own copy of the list; this stops them too.
+            self.subscriptionEpoch += 1
+        }
     }
 
     /// Get the value of the feature with a fallback
@@ -1295,7 +1329,11 @@ protocol GrowthBookProtocol: AnyObject {
         withLock {
             let result = _runExperiment(experiment: experiment)
             let subscribers = self.subscriptions
-            notifySubscribers { subscribers.forEach { $0(experiment, result) } }
+            let epoch = self.subscriptionEpoch
+            notifySubscribers { [weak self] in
+                guard let self, self.withLock({ self.subscriptionEpoch == epoch }) else { return }
+                subscribers.forEach { $0(experiment, result) }
+            }
             return result
         }
     }
