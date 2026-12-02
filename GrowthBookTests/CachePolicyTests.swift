@@ -184,6 +184,22 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
         XCTAssertGreaterThanOrEqual(mock.callCount, 1, "The default .cacheFirst policy should fetch on init")
     }
 
+    /// Under remote eval `.cacheOnly` would keep serving the previous user's server-side evaluation
+    /// after a user switch, so it is treated as `.cacheFirst`: an attribute change re-evaluates.
+    func testCacheOnlyIsTreatedAsCacheFirstUnderRemoteEval() {
+        let mock = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil)
+        let model = GrowthBookModel(apiHost: "https://host.com", clientKey: "cache-policy-tests",
+                                    remoteEval: true, cachePolicy: .cacheOnly)
+        let sdk = GrowthBookBuilder(growthBookBuilderModel: model, networkDispatcher: mock, cachingManager: cache)
+            .initializer()
+        let afterInit = mock.callCount
+
+        sdk.setForcedVariations(forcedVariations: ["exp": 1])
+
+        XCTAssertEqual(sdk.featureVM.cachePolicy, .cacheFirst)
+        XCTAssertEqual(mock.callCount, afterInit + 1, "the remote-eval input change must reach the server")
+    }
+
     /// A streamed payload comes from the network, so `.cacheOnly` opens no streaming connection.
     func testCacheOnlyOpensNoStreamingConnection() {
         let mock = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil)

@@ -17,7 +17,10 @@ import Foundation
     /// Never hit the network — serve only what is in the cache. Useful for an explicit offline
     /// mode. Note: this applies even to `refreshCache()` and initialization, so features come
     /// solely from a previously persisted cache, and `backgroundSync` opens no streaming
-    /// connection. With an empty cache the refresh reports the error rather than success. With
-    /// `remoteEval`, attribute changes are not re-evaluated.
+    /// connection. With an empty cache the refresh reports the error rather than success.
+    ///
+    /// Not supported with `remoteEval`, where it is treated as `.cacheFirst` and an error is
+    /// logged: a cached remote evaluation was computed for the attributes it was made for, so
+    /// serving only the cache would show the next user the previous one's features.
     case cacheOnly = 2
 }
