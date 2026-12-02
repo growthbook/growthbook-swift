@@ -255,7 +255,7 @@ public struct FeatureEvaluatedEvent: Encodable {
 
     /// The identifying attributes this event belongs to, or nil when none were configured or none
     /// were present. Only these enter the dedupe key — see `Config.dedupeKeyAttributes`.
-    private let identity: JSON?
+    let identity: JSON?
 
     /// Keyed on who was evaluated as well as on the evaluation: feature usage belongs to someone,
     /// and nothing in the event itself says who.
@@ -268,24 +268,31 @@ public struct FeatureEvaluatedEvent: Encodable {
             .encode(to: encoder)
     }
 
+    /// The public initialiser, unchanged from before identity existed so prebuilt callers keep
+    /// their symbol. The event's identity is the tracking plugin's default; the dedupe key it
+    /// feeds is internal to the SDK.
+    public init(featureKey: String, result: FeatureResult, attributes: JSON) {
+        self.init(featureKey: featureKey, result: result, attributes: attributes,
+                  dedupeKeyAttributes: GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes)
+    }
+
     /// - Parameter dedupeKeyAttributes: which attributes identify the unit this evaluation
     ///   belongs to. Narrowing to these rather than taking the whole map is what keeps an
     ///   unrelated attribute moving — `sessionCount`, `appVersion` — from re-reporting every
-    ///   feature. Defaults to the tracking plugin's default, so a custom plugin building this
-    ///   event gets the same identity rather than none.
+    ///   feature.
     ///
-    /// A number is keyed as its string form, as bucketing formats it, so `id: 123` and
-    /// `id: "123"` are the same user rather than two. Other values — an object configured as
-    /// the identity, say — are keyed as they are; null or absent ones give no identity.
-    public init(featureKey: String, result: FeatureResult, attributes: JSON,
-                dedupeKeyAttributes: [String] = GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes) {
+    /// A scalar counts as identity on the same terms as for bucketing (`Utils.hashableValue`): a
+    /// number is keyed as its string form, so `id: 123` and `id: "123"` are one user, and an empty
+    /// string, zero or a bool is no identity — a logged-out placeholder like `id: ""` must not make
+    /// every logged-out user one. An object or array configured as the identity is keyed as it is.
+    init(featureKey: String, result: FeatureResult, attributes: JSON, dedupeKeyAttributes: [String]) {
         var identifying: [String: JSON] = [:]
         for key in dedupeKeyAttributes {
             let value = attributes[key]
             switch value.type {
-            case .null, .unknown: continue
-            case .number: identifying[key] = JSON(value.stringValue)
-            default: identifying[key] = value
+            case .dictionary, .array: identifying[key] = value
+            default:
+                if let scalar = Utils.hashableValue(value) { identifying[key] = JSON(scalar) }
             }
         }
         self.identity = identifying.isEmpty ? nil : JSON(identifying)

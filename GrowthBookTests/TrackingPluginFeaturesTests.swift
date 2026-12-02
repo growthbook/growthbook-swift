@@ -204,6 +204,16 @@ final class TrackingPluginFeaturesTests: XCTestCase {
         XCTAssertEqual(recorder.events.count, 1)
     }
 
+    /// Identity follows bucketing's rules: a logged-out placeholder (`id: ""`), zero or a bool is
+    /// no identity, so it can't make every logged-out user one "user".
+    func testPlaceholderIdsAreNoIdentity() {
+        let result = featureResult()
+        for placeholder in [JSON(""), JSON(0), JSON(true)] {
+            let event = FeatureEvaluatedEvent(featureKey: "my-flag", result: result, attributes: JSON(["id": placeholder]))
+            XCTAssertNil(event.identity, "\(placeholder) must not count as a user")
+        }
+    }
+
     /// A plugin that builds the event itself, without saying which attributes identify the user,
     /// gets the tracking plugin's default identity rather than none — none was the bug.
     func testTheEventsOwnInitialiserDefaultsToTheStandardIdentity() {

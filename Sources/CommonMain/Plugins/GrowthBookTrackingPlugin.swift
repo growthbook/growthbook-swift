@@ -24,7 +24,9 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         ///
         /// Feature evaluations are keyed per user (see `dedupeKeyAttributes`), so an app that
         /// evaluates for many users fills the cache faster, and an evicted key is sent again
-        /// for a user who is still active. Raise it if one process sees many users.
+        /// for a user who is still active. Exposures share the same cache, so they are evicted
+        /// sooner too and an unchanged `Experiment Viewed` can be re-sent. Raise it if one process
+        /// sees many users or reads many flags.
         public let dedupeCacheSize: Int
         /// Attributes that identify *who* a feature evaluation belongs to, and the only ones that
         /// enter its dedupe key.
@@ -216,8 +218,10 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         guard config.enableFeatureUsageEvents else { return }
         queue.async {
             guard self.isInitialized else { return }
-            self.warnOnceIfNoIdentity(attributes ?? JSON([:]))
-            self.enqueue(.featureEvaluated(FeatureEvaluatedEvent(featureKey: featureKey, result: result, attributes: attributes ?? JSON([:]), dedupeKeyAttributes: self.config.dedupeKeyAttributes)))
+            let event = FeatureEvaluatedEvent(featureKey: featureKey, result: result, attributes: attributes ?? JSON([:]),
+                                              dedupeKeyAttributes: self.config.dedupeKeyAttributes)
+            self.warnOnceIfNoIdentity(event)
+            self.enqueue(.featureEvaluated(event))
         }
     }
 
@@ -225,9 +229,14 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
     /// default expects `id` — otherwise stays silent while every user collapses into one.
     private var warnedNoIdentity = false
 
-    private func warnOnceIfNoIdentity(_ attributes: JSON) {
-        guard !warnedNoIdentity, !config.dedupeKeyAttributes.isEmpty else { return }
-        guard !config.dedupeKeyAttributes.contains(where: { attributes[$0].type != .null && attributes[$0].type != .unknown }) else { return }
+    ///
+    /// Read from the event itself, so the warning and the key can't disagree about what counts as
+    /// identity. Skipped while deduplication is off (nothing is collapsed then) and while the
+    /// attributes are still empty: an app that loads its user asynchronously evaluates once before
+    /// `setAttributes`, and warning then would spend the one warning on a correct configuration.
+    private func warnOnceIfNoIdentity(_ event: FeatureEvaluatedEvent) {
+        guard !warnedNoIdentity, config.dedupeCacheSize > 0, !config.dedupeKeyAttributes.isEmpty,
+              event.identity == nil, !event.attributes.dictionaryValue.isEmpty else { return }
         warnedNoIdentity = true
         logger.warning("GrowthBookTrackingPlugin: none of dedupeKeyAttributes \(config.dedupeKeyAttributes) is set on the " +
                        "evaluated attributes, so feature usage from different users is deduplicated together. " +
