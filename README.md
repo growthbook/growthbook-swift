@@ -164,6 +164,32 @@ func isOn(feature id: String) -> Bool
 func setEncryptedFeatures(encryptedString: String, encryptionKey: String, subtle: CryptoProtocol? = nil)
 ```
 
+- Updating user attributes at runtime. There are three APIs with different semantics:
+
+  - `setAttributes(attributes:)` **replaces** the whole attribute map — anything not included is dropped.
+  - `updateAttributes(attributes:)` **merges one level deep**: new keys are added, existing keys are overwritten, untouched keys are kept, and nested objects and arrays are replaced wholesale. This matches the TS SDK's `updateAttributes()`. An `NSNull` value keeps the key with a null value rather than removing it (as in TS and Kotlin; the Java SDK removes it) — to remove a key, rebuild the map with `setAttributes`.
+  - `appendAttributes(attributes:)` **merges deeply**: nested objects are merged recursively and arrays are **appended**.
+
+  The two merge APIs differ on nested values:
+
+  | Existing | Merged in | `updateAttributes` | `appendAttributes` |
+  | --- | --- | --- | --- |
+  | `["tags": ["a"]]` | `["tags": ["b"]]` | `["tags": ["b"]]` | `["tags": ["a", "b"]]` |
+  | `["user": ["id": 1, "name": "Alice"]]` | `["user": ["name": "Bob"]]` | `["user": ["name": "Bob"]]` | `["user": ["id": 1, "name": "Bob"]]` |
+
+  In remote-eval mode all three trigger a fresh remote evaluation, since attributes are part of the evaluation request (except under `stableSession` once the session is established).
+
+```swift
+sdkInstance.setAttributes(attributes: ["id": "1"])
+// Replaces everything — attributes are now { "id": "1" }
+
+sdkInstance.updateAttributes(attributes: ["plan": "pro"])
+// One-level merge — attributes are now { "id": "1", "plan": "pro" }
+
+try sdkInstance.appendAttributes(attributes: ["plan": "pro"])
+// Deep merge — same result here; differs once nested values are involved
+```
+
 
 ## Models
 

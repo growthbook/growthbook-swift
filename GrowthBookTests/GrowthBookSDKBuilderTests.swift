@@ -618,6 +618,96 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         XCTAssertEqual(roles, ["admin", "editor", "viewer"])
     }
 
+    // MARK: - updateAttributes (one-level merge)
+
+    private func makeAttributesSDK() -> GrowthBookSDK {
+        GrowthBookBuilder(apiHost: testApiHost,
+                          clientKey: testClientKey,
+                          attributes: [:],
+                          trackingCallback: { _, _ in },
+                          refreshHandler: nil,
+                          backgroundSync: false).initializer()
+    }
+
+    func testUpdateAttributesMergesTopLevelKeys() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["name": "Alice", "country": "US"])
+        sdkInstance.updateAttributes(attributes: ["age": 30, "country": "DE"])
+
+        let result = sdkInstance.getGBContext().attributes
+        XCTAssertEqual(result["name"].stringValue, "Alice", "Untouched keys are kept")
+        XCTAssertEqual(result["country"].stringValue, "DE", "Existing keys are overwritten")
+        XCTAssertEqual(result["age"].intValue, 30, "New keys are added")
+    }
+
+    /// The difference from `appendAttributes`: nested values are replaced, not merged, as in the
+    /// TS SDK's `updateAttributes()`.
+    func testUpdateAttributesReplacesNestedObjectsWholesale() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["user": ["id": 1, "name": "Alice"]])
+        sdkInstance.updateAttributes(attributes: ["user": ["name": "Bob"]])
+
+        let user = sdkInstance.getGBContext().attributes["user"]
+        XCTAssertEqual(user["name"].stringValue, "Bob")
+        XCTAssertFalse(user.dictionaryValue.keys.contains("id"), "The nested object is replaced, so 'id' is gone")
+    }
+
+    /// The same inputs through both merge APIs must differ, which is why both exist.
+    func testUpdateAttributesReplacesArraysWhereAppendAttributesAppends() throws {
+        let shallow = makeAttributesSDK()
+        shallow.setAttributes(attributes: ["tags": ["a"]])
+        shallow.updateAttributes(attributes: ["tags": ["b"]])
+
+        let deep = makeAttributesSDK()
+        deep.setAttributes(attributes: ["tags": ["a"]])
+        try deep.appendAttributes(attributes: ["tags": ["b"]])
+
+        XCTAssertEqual(shallow.getGBContext().attributes["tags"].arrayValue.map { $0.stringValue }, ["b"])
+        XCTAssertEqual(deep.getGBContext().attributes["tags"].arrayValue.map { $0.stringValue }, ["a", "b"])
+    }
+
+    /// Pins that `NSNull` keeps the key with a null value. TS and Kotlin do the same; the Java SDK
+    /// removes the key instead, so this is a decision rather than an oversight to "fix".
+    func testUpdateAttributesKeepsKeyWithNullValue() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["plan": "pro", "id": "1"])
+        sdkInstance.updateAttributes(attributes: ["plan": NSNull()])
+
+        let attributes = sdkInstance.getGBContext().attributes
+        XCTAssertTrue(attributes.dictionaryValue.keys.contains("plan"), "The key is kept")
+        XCTAssertEqual(attributes["plan"].type, .null)
+        XCTAssertEqual(attributes["id"].stringValue, "1")
+    }
+
+    func testUpdateAttributesWithEmptyDictionaryChangesNothing() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["id": "1"])
+        sdkInstance.updateAttributes(attributes: [:])
+
+        XCTAssertEqual(sdkInstance.getGBContext().attributes, JSON(["id": "1"]))
+    }
+
+    func testConcurrentUpdateAttributesKeepEveryKey() {
+        let sdkInstance = makeAttributesSDK()
+        sdkInstance.setAttributes(attributes: ["base": 0])
+
+        let iterations = 200
+        DispatchQueue.concurrentPerform(iterations: iterations) { i in
+            sdkInstance.updateAttributes(attributes: ["key\(i)": i])
+            _ = sdkInstance.getGBContext().attributes["base"].intValue
+        }
+
+        let attributes = sdkInstance.getGBContext().attributes
+        XCTAssertEqual(attributes["base"].intValue, 0)
+        for i in 0..<iterations {
+            XCTAssertEqual(attributes["key\(i)"].intValue, i, "key\(i) was lost to a concurrent merge")
+        }
+    }
+
     // MARK: - Attribute changes in remote-eval mode
 
     private func makeRemoteEvalSDK(clientKey: String, client: MockNetworkClient, stableSession: Bool = false) -> GrowthBookSDK {
@@ -653,6 +743,11 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         XCTAssertEqual(client.callCount, 3)
         XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
         XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "pro")
+
+        sdk.updateAttributes(attributes: ["plan": "team"])
+        XCTAssertEqual(client.callCount, 4)
+        XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
+        XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "team")
     }
 
     /// Under stableSession the result of a refetch couldn't be applied, so attribute changes
@@ -667,6 +762,7 @@ class GrowthBookSDKBuilderTests: XCTestCase {
 
         sdk.setAttributes(attributes: ["id": "u2"])
         try sdk.appendAttributes(attributes: ["plan": "pro"])
+        sdk.updateAttributes(attributes: ["plan": "team"])
         XCTAssertEqual(client.callCount, 1)
     }
 

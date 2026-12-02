@@ -1214,9 +1214,12 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
-    /// Merges the provided user attributes with the existing ones. In remote-eval mode this
-    /// triggers a fresh remote evaluation, except under stableSession once the session is
-    /// established (see `refreshForRemoteEval`).
+    /// Merges the provided user attributes with the existing ones, deeply: nested objects are
+    /// merged recursively and arrays are appended (see `JSON.merged(with:)`). This is **not** the
+    /// TypeScript SDK's `updateAttributes()`; see `updateAttributes(attributes:)` for that.
+    ///
+    /// In remote-eval mode this triggers a fresh remote evaluation, except under stableSession once
+    /// the session is established (see `refreshForRemoteEval`).
     /// - Throws: `SwiftyJSON.Error.wrongType` if the top-level JSON types differ
     @objc public func appendAttributes(attributes: Any) throws {
         try withLock {
@@ -1224,6 +1227,34 @@ protocol GrowthBookProtocol: AnyObject {
             let updatedAttributes = try evalData.attributes.merged(with: JSON(attributes))
             contextManager.updateEvalData { data in
                 data.attributes = updatedAttributes
+            }
+            refreshStickyBucketService()
+            refreshForRemoteEval()
+        }
+    }
+
+    /// Merges the provided user attributes into the existing ones, one level deep: new keys are
+    /// added, existing keys are overwritten, keys not in `attributes` are kept, and nested objects
+    /// and arrays are **replaced wholesale**. This is the TypeScript SDK's `updateAttributes()`,
+    /// so attribute logic mirrored from the web or Android SDKs gives the same result here. Use
+    /// `appendAttributes(attributes:)` for a deep merge that appends arrays.
+    ///
+    /// A key mapped to `NSNull` keeps the key with a null value; it is not removed (as in the
+    /// TypeScript and Kotlin SDKs; the Java SDK removes it). To remove a key, rebuild the map with
+    /// `setAttributes(attributes:)`.
+    ///
+    /// In remote-eval mode this triggers a fresh remote evaluation, except under stableSession once
+    /// the session is established (see `refreshForRemoteEval`).
+    /// - Parameter attributes: the attributes to merge in. Typed as a dictionary rather than `Any`
+    ///   like the other setters, because a one-level merge is only defined for a key/value map.
+    @objc public func updateAttributes(attributes: [String: Any]) {
+        withLock {
+            var merged = contextManager.getEvaluationData().attributes.dictionaryValue
+            for (key, value) in JSON(attributes).dictionaryValue {
+                merged[key] = value
+            }
+            contextManager.updateEvalData { data in
+                data.attributes = JSON(merged)
             }
             refreshStickyBucketService()
             refreshForRemoteEval()
