@@ -783,6 +783,9 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Get Context - Holding the complete data regarding cached features & attributes etc.
     /// Note: This method is kept for backward compatibility but returns a Context created from ContextManager
+    ///
+    /// `trackingClosure` is the sink evaluation actually uses. While no sink is installed that is
+    /// the closure that holds exposures for `setTrackingCallback`, so calling it adds to them.
     @objc public func getGBContext() -> Context {
         withLock {
             let globalConfig = contextManager.getGlobalConfig()

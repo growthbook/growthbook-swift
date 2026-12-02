@@ -443,8 +443,28 @@ sdkInstance.setTrackingCallback { experiment, result in
 ```
 
 While no callback is installed, exposures are held. `setTrackingCallback` delivers them to the new
-sink before it returns, each one once, without waiting for a re-evaluation; later evaluations
-report to it directly.
+sink before it returns, each one once and in the order they happened, without waiting for a
+re-evaluation; later evaluations report to it directly.
+
+**Held exposures and privacy.** Nothing held is sent anywhere unless `setTrackingCallback` is
+called. A held exposure carries the user's hash attribute and value — usually the user id — and is
+kept in memory only, for the life of the SDK instance, up to 1000 distinct exposures (the oldest
+are dropped past that). If the user declines tracking, call `discardHeldExposures()`; exposures
+from later evaluations are held again until a sink is installed, so call it again if the user
+keeps declining.
+
+```swift
+sdkInstance.discardHeldExposures()   // the user declined tracking
+```
+
+Limits worth knowing:
+
+- Only the convenience initialisers hold. `init(growthBookBuilderModel:)` never does, because its
+  model always carries a closure (see the note below).
+- Once a sink is installed there is no way back to holding. If the user revokes consent
+  mid-session, make the sink itself stop sending; `setTrackingCallback` does not accept `nil`.
+- `getGBContext().trackingClosure` returns the closure evaluation uses — while no sink is installed,
+  the one that holds. Calling it yourself adds to the held exposures.
 
 > **Note:** omit the callback rather than passing an empty one. The SDK cannot tell `{ _, _ in }`
 > from a no-op you meant, so it treats it as a sink: exposures reported to it are not held, and

@@ -87,8 +87,8 @@ class RuntimeTrackingCallbackTests: XCTestCase {
     }
 
     /// The same exposure seen repeatedly before the sink arrives is still one exposure. The dedup
-    /// history marks it on the first evaluation whatever it was reported to, so it reaches the
-    /// buffer more than once and must not be delivered more than once.
+    /// history marks it on the first evaluation, so repeats never reach the buffer; this pins that
+    /// the combination delivers it exactly once.
     func testTheSameExposureHeldTwiceIsDeliveredOnce() {
         let sdk = makeSDK()
         let sink = Sink()
