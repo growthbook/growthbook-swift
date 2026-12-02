@@ -240,17 +240,25 @@ class FeaturesViewModel {
         // A cancelled or replaced loop must not rearm, or stopPolling() would leave a timer behind.
         guard pollTimer === timer else { pollLock.unlock(); return }
         pollFailures = failed ? pollFailures + 1 : 0
-        let delay = pollFailures > 0
-            ? Self.backoffDelay(interval: interval, failures: pollFailures)
-            : interval
+        let delay = Self.nextPollDelay(interval: interval, failures: pollFailures)
         pollLock.unlock()
         timer.schedule(deadline: .now() + delay)
+    }
+
+    /// The wait before the next round: the configured interval while rounds succeed, the backoff
+    /// after failures — but never shorter than the interval. The backoff's five-minute ceiling is
+    /// below a long interval (the README's own example polls every 300s), and without the floor a
+    /// failing host was polled *more* often than a healthy one: a 3600s interval fell to 200–300s.
+    static func nextPollDelay(interval: TimeInterval, failures: Int) -> TimeInterval {
+        guard failures > 0 else { return interval }
+        return max(interval, backoffDelay(interval: interval, failures: failures))
     }
 
     /// Exponential backoff with jitter, capped at `maxPollBackoff`. The jitter matters when many
     /// devices lose the same host at once: without it they all retry in lockstep and arrive as one
     /// burst. The base is capped at two thirds of the ceiling before the jitter (×1–1.5), so the
-    /// delay never exceeds the ceiling and devices stuck at it still spread out.
+    /// delay never exceeds the ceiling and devices stuck at it still spread out. `nextPollDelay`
+    /// keeps the result from undercutting the interval.
     static func backoffDelay(interval: TimeInterval, failures: Int) -> TimeInterval {
         let maxJitter = 1.5
         let exponential = interval * pow(2, Double(max(0, failures - 1)))
@@ -309,13 +317,25 @@ class FeaturesViewModel {
 
     func connectBackgroundSync(sseUrl: String) {
         guard let url = URL(string: sseUrl) else { return }
-
-        // Disconnect existing connection if any
-        sseHandler?.disconnect()
-
         let streamingUpdate = makeStreamingHandler(url: url)
-        sseHandler = streamingUpdate
+        replaceStream(with: streamingUpdate)
         streamingUpdate.connect()
+    }
+
+    /// Installs `handler` as the stream, tearing down the one it replaces.
+    ///
+    /// The old handler's own disconnect report is ignored once it is replaced (see
+    /// `isCurrentStream`), so the replacement is reported here instead: the old stream is gone and
+    /// the new one has not opened, which is exactly when polling should run. Without this a stream
+    /// that had been open left polling paused until the new one opened — for good, if it never did.
+    /// Separate from `connectBackgroundSync` so a test can drive it without opening a connection.
+    func replaceStream(with handler: SSEHandler) {
+        let previous = sseHandler
+        sseHandler = handler
+        previous?.disconnect()
+        if previous != nil {
+            streamDidClose(deliberate: false)
+        }
     }
     
     deinit {

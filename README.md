@@ -456,14 +456,15 @@ Notes:
   same endpoint and the stream is the cheaper of the two, so a stream that opens (HTTP 200) pauses
   the loop, and one that drops resumes it — whether the stream has given up or is only waiting to
   reconnect, since a stream blocked by a proxy retries indefinitely and never delivers.
-  `stopPolling()` ends both.
+  `stopPolling()` ends polling whether it is running or paused; it does not touch the stream.
 - `startPolling()` returns `false` when no interval was configured or a loop is already running,
   and also while the stream is open. In that last case the request is kept: polling starts by
   itself if the stream drops, and `isPolling` reports whether the loop is running right now.
 - Each round ignores `ttlSeconds`. `refreshCache()` skips the network while the cache is fresh, so
   an interval shorter than the TTL would otherwise issue no requests at all.
 - A failing host is backed off exponentially with jitter, capped at five minutes, so a recovered
-  host is still noticed and many devices that fail together do not return as one burst.
+  host is still noticed and many devices that fail together do not return as one burst. The wait
+  never drops below the configured interval, so an interval longer than five minutes is kept.
 
 ## Remote Evaluation
 

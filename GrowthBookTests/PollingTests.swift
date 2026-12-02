@@ -587,6 +587,38 @@ class PollingTests: XCTestCase {
     /// A host that is down must not be polled at the configured rate: the delay grows, is capped so
     /// recovery is still noticed, and carries jitter so many devices that fail together do not all
     /// return as one burst.
+    /// The backoff's ceiling is below a long interval. Without a floor, a failing host was polled
+    /// more often than a healthy one — 200–300s instead of the configured 300s or 3600s.
+    func testAFailingHostIsNeverPolledMoreOftenThanAHealthyOne() {
+        for interval in [10.0, 300, 3600] as [TimeInterval] {
+            for failures in 0...12 {
+                XCTAssertGreaterThanOrEqual(FeaturesViewModel.nextPollDelay(interval: interval, failures: failures), interval,
+                                            "interval \(interval), \(failures) failures")
+            }
+        }
+    }
+
+    /// Replacing an open stream hands back to polling until the new one opens. The old handler's
+    /// own report is ignored once it is replaced, so without this the loop stayed paused.
+    func testReplacingAnOpenStreamResumesPollingUntilTheNewOneOpens() {
+        let vm = makeViewModel()
+        let old = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        vm.replaceStream(with: old)
+        XCTAssertTrue(vm.startPolling(interval: 60) { $0(nil) })
+        deliverResponse(statusCode: 200, to: old)
+        waitUntil(!vm.isPolling)
+        XCTAssertFalse(vm.isPolling, "the open stream pauses the loop")
+
+        let new = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        vm.replaceStream(with: new)   // not opened: a test must not dial the host
+
+        waitUntil(vm.isPolling)
+        XCTAssertTrue(vm.isPolling, "the replacement has not opened, so polling resumes")
+        vm.stopPolling()
+        vm.sseHandler = nil
+        new.disconnect()
+    }
+
     func testBackoffGrowsIsCappedAndCarriesJitter() {
         let interval: TimeInterval = 10
 

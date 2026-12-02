@@ -360,6 +360,27 @@ final class SSEHandlerReconnectTests: XCTestCase {
         XCTAssertEqual(handler.connectionStatus, .disconnected)
     }
 
+    /// A `disconnect()` that lands while a completion is being handled — after the completion
+    /// read the status, before its reconnect fires — must still stop the reconnect. Here the
+    /// completion's own status write is replayed after the disconnect, which is the interleaving
+    /// that used to bring a torn-down stream back.
+    func testADisconnectDuringACompletionStopsTheReconnect() {
+        final class RecordingHandler: SSEHandler {
+            var connects = 0
+            override func connect(lastEventId: String? = nil) { connects += 1 }
+        }
+        let recording = RecordingHandler(url: URL(string: "https://example.com/events")!)
+        recording.retryTime = 10
+        recording.connectionStatus = .connected
+
+        recording.handleStreamCompletion(statusCode: nil, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        recording.disconnect()
+        recording.connectionStatus = .connecting   // the completion's write, landing after disconnect()
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(recording.connects, 0, "a disconnected handler must not dial the host again")
+    }
+
     /// Cancellation from any other source is deliberate too, so it is not a transport failure.
     func testCancelledTaskIsNotRetried() {
         handler.connectionStatus = .connected

@@ -26,6 +26,16 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
     private var urlSession: URLSession?
 
     private(set) var retryCount = 0
+    /// Bumped by `disconnect()`. A completion captures it on entry, and a scheduled reconnect only
+    /// runs if it is unchanged — so a `disconnect()` that lands while a completion is being
+    /// handled can't be overwritten by that completion's status write and dial the host again.
+    private var disconnectGeneration = 0
+    private let generationLock = NSLock()
+
+    private var currentDisconnectGeneration: Int {
+        generationLock.lock(); defer { generationLock.unlock() }
+        return disconnectGeneration
+    }
     /// The ceiling the backoff climbs to and then stays at. Matches the reference SDK's
     /// `MAX_BACKOFF_MS`. Reconnecting is not abandoned at the ceiling, so this is the steady-state
     /// poll interval for as long as the server is unreachable — which is why it is minutes rather
@@ -92,6 +102,7 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
     }
 
     public func disconnect() {
+        generationLock.lock(); disconnectGeneration += 1; generationLock.unlock()
         connectionStatus = .disconnected
         urlSession?.invalidateAndCancel()
         // Reset on operationQueue to avoid a data race with delegate methods
@@ -167,6 +178,7 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
     /// Internal rather than private so tests can drive it: the delegate callback above carries a
     /// `URLSessionTask`, which tests cannot construct.
     func handleStreamCompletion(statusCode: Int?, error: NSError?) {
+        let generation = currentDisconnectGeneration
         // A cancelled task means the stream was torn down deliberately — `disconnect()`, or the
         // session being invalidated — so it must not come back on its own.
         let wasCancelled = error?.domain == NSURLErrorDomain && error?.code == NSURLErrorCancelled
@@ -188,7 +200,8 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
             let delay = jitteredDelay(for: retryCount)
             retryCount += 1
             mainQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
-                guard let self, self.connectionStatus != .disconnected else { return }
+                guard let self, self.connectionStatus != .disconnected,
+                      self.currentDisconnectGeneration == generation else { return }
                 self.connect(lastEventId: self.lastEventId)
             }
             mainQueue.async { [weak self] in self?.onDisconnect?(statusCode, true, error) }

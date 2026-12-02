@@ -805,7 +805,8 @@ protocol GrowthBookProtocol: AnyObject {
     /// stream is the cheaper of the two — but configuring streaming does not rule polling out: a
     /// stream that is never delivered is exactly why polling exists. The loop runs whenever the
     /// stream is not open. A stream that opens pauses it; one that drops, for good or only until it
-    /// reconnects, resumes it. `stopPolling()` ends both.
+    /// reconnects, resumes it. `stopPolling()` ends polling whether it is running or paused, and
+    /// leaves the stream alone.
     ///
     /// - Returns: whether a loop started now. False, with a log line, when no interval is
     ///   configured or a loop is already running — and when the stream is open, in which case the
@@ -817,11 +818,18 @@ protocol GrowthBookProtocol: AnyObject {
                 logger.info("startPolling ignored — no polling interval configured")
                 return false
             }
+            let globalConfig = contextManager.getGlobalConfig()
+            if globalConfig.stableSession && !globalConfig.remoteEval {
+                // Each round still downloads and caches the payload for the next session, but none
+                // of it is applied to this one — likely not what was meant.
+                logger.warning("startPolling under stableSession: rounds are cached for the next session but not applied to this one")
+            }
             let started = featureVM.startPolling(interval: interval) { [weak self] completion in
                 guard let self else { return completion(nil) }
                 // Forced: the interval the caller configured is the interval they asked for, and
-                // one shorter than `ttlSeconds` would otherwise send nothing. A forced fetch also
-                // skips re-reading the disk cache, which would re-apply it on every round.
+                // one shorter than `ttlSeconds` would otherwise send nothing. A forced fetch skips
+                // the up-front disk cache read; a 304 or a failed round still re-reads the cache,
+                // as any refresh does.
                 self.performRefresh(force: true, completion: completion)
             }
             if !started {
