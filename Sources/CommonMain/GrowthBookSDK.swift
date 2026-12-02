@@ -1243,6 +1243,11 @@ protocol GrowthBookProtocol: AnyObject {
     /// Exposures held while no sink was installed are delivered to this one before it returns.
     /// They are held only when the builder was given no callback at all: an empty closure counts as
     /// a sink, so leave the callback out until the real one exists.
+    ///
+    /// Nothing held is ever sent anywhere unless this is called. Held exposures carry the user's
+    /// hash attribute and value — usually the user id — and live in memory only, for the life of
+    /// the SDK instance, up to 1000 distinct exposures (the oldest are dropped past that). If the
+    /// user declines tracking, call `discardHeldExposures()`.
     /// - Parameter trackingCallback: the sink experiment exposures are reported to.
     @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
         let held = withLock { contextManager.setTrackingClosure(trackingCallback) }
@@ -1252,6 +1257,16 @@ protocol GrowthBookProtocol: AnyObject {
         for (experiment, result) in held {
             trackingCallback(experiment, result)
         }
+    }
+
+    /// Drops the exposures held while no tracking sink was installed, without delivering them.
+    ///
+    /// Call it when the user declines tracking: otherwise the held exposures — which carry the
+    /// user's hash attribute and value, usually the user id — stay in memory for the life of the
+    /// SDK instance. Later exposures are still held until a sink is installed, so call it again if
+    /// the user keeps declining. Does nothing once a sink is installed, since nothing is held then.
+    @objc public func discardHeldExposures() {
+        withLock { contextManager.discardDeferredExposures() }
     }
 
     /// Sets custom attribute values that override the default ones

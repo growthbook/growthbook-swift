@@ -62,6 +62,11 @@ import Foundation
   /// deliver them in arbitrary order; the reference SDK's `Map` keeps insertion order, and a sink
   /// that timestamps on receipt would otherwise get the sequence shuffled.
   private var deferredOrder: [String] = []
+  /// Upper bound on `deferredExposures`. With no sink ever installed the buffer would otherwise
+  /// grow with every distinct user × experiment × variation for the life of the instance. Past
+  /// the bound the oldest exposure is dropped: a sink that arrives that late is unlikely to want
+  /// the earliest ones most.
+  static let maxDeferredExposures = 1000
 
   /// The sink evaluation should use: the override when one was installed, otherwise the closure
   /// the SDK was built with — or, when the app supplied none, one that holds the exposure until a
@@ -80,7 +85,16 @@ import Foundation
     let key = ExperimentHelper.dedupeKey(experiment, result)
     if deferredExposures.updateValue((experiment, result), forKey: key) == nil {
       deferredOrder.append(key)
+      if deferredOrder.count > Self.maxDeferredExposures {
+        deferredExposures[deferredOrder.removeFirst()] = nil
+      }
     }
+  }
+
+  /// Drops every held exposure without delivering it — for when the user declines tracking.
+  func discardDeferredExposures() {
+    deferredExposures = [:]
+    deferredOrder = []
   }
 
   /// Takes the held exposures out of the buffer, oldest first.

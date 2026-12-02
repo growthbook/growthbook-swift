@@ -161,6 +161,33 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         XCTAssertTrue(otherThreadGotTheLock, "the sink ran while the SDK lock was held")
     }
 
+    /// A user who declines tracking: the app discards what was held, and a sink installed later —
+    /// for another purpose, or after a later consent — must not receive it.
+    func testDiscardedExposuresAreNeverDelivered() {
+        let sdk = makeSDK()
+        let sink = Sink()
+        runExperiment(sdk, key: "declined-\(UUID().uuidString)")
+
+        sdk.discardHeldExposures()
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.count, 0)
+    }
+
+    /// With no sink ever installed the buffer is bounded; past the bound the oldest go first.
+    func testTheBufferIsBoundedAndDropsTheOldest() {
+        let sdk = makeSDK()
+        let sink = Sink()
+        let limit = ContextManager.maxDeferredExposures
+        let keys = (0...limit).map { "bounded-\($0)-\(UUID().uuidString)" }  // one over the limit
+
+        keys.forEach { runExperiment(sdk, key: $0) }
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.count, limit)
+        XCTAssertEqual(sink.recorded, Array(keys.dropFirst()), "the oldest exposure is the one dropped")
+    }
+
     /// Nothing is held when the app did supply a sink: those exposures were delivered as they
     /// happened, and replaying them into a replacement sink would report them twice.
     func testExposuresDeliveredToABuilderSinkAreNotReplayed() {
