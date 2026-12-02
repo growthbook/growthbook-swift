@@ -4,7 +4,8 @@ import Foundation
 @objc public class Context: NSObject {
     /// The exposure history for evaluation contexts built from this `Context` by the legacy
     /// `Utils.initializeEvalContext`: one per `Context`, so repeated evaluations through it dedupe
-    /// as they did with the old process-wide set, without one context silencing another.
+    /// as they did with the old process-wide set, without one context silencing another. An SDK
+    /// built from a `Context` (`GrowthBookSDK(context:)`) keeps its own history instead.
     let experimentHelper = ExperimentHelper()
     /// Your api host
     public let apiHost: String?

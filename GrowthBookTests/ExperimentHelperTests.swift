@@ -90,7 +90,7 @@ final class ExperimentExposureScopeTests: XCTestCase {
 
     /// The headline case: an app that rebuilds the SDK — a new environment, a new client key, a
     /// login handled by re-initialising — used to lose every exposure the previous instance saw.
-    func testAFreshSdkAfterCloseReportsAgain() {
+    func testARebuiltSdkReportsAgain() {
         var first = 0, second = 0
 
         let sdk1 = makeSDK { first += 1 }
@@ -102,6 +102,23 @@ final class ExperimentExposureScopeTests: XCTestCase {
 
         XCTAssertEqual(first, 1)
         XCTAssertEqual(second, 1, "The replacement SDK inherited the old instance's history")
+    }
+
+    /// The same through `run(experiment:)`, the other evaluator path that reads the history: per
+    /// instance, and kept across an attribute change that doesn't change the exposure.
+    func testDirectRunsUseThePerInstanceHistory() {
+        var a = 0, b = 0
+        let sdkA = makeSDK { a += 1 }
+        let sdkB = makeSDK { b += 1 }
+        let experiment = Experiment(key: "run-scope-exp", variations: [0, 1])
+
+        _ = sdkA.run(experiment: experiment)
+        _ = sdkB.run(experiment: experiment)
+        sdkA.setAttributes(attributes: ["id": "user-A", "plan": "pro"])
+        _ = sdkA.run(experiment: experiment)
+
+        XCTAssertEqual(a, 1, "an unrelated attribute change must not re-report")
+        XCTAssertEqual(b, 1, "the second instance was silenced by the first")
     }
 
     /// close() shuts the plugins only; evaluations and the tracking callback carry on. Clearing

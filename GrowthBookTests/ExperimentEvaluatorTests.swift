@@ -205,7 +205,7 @@ class ExperimentEvaluatorTests: XCTestCase {
     func testTrackingCallbackFiredWhenInExperiment() {
         var tracked = false
         let globalContext = GlobalContext()
-        // Use unique userId so ExperimentHelper shared cache doesn't suppress the callback
+        // Unique per run for readability; the exposure history is per context now, not shared
         let uniqueId = "tracking-test-\(UUID().uuidString)"
         let userContext = UserContext(attributes: JSON(["id": uniqueId]))
         let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false, trackingClosure: { _, _ in

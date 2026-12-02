@@ -349,9 +349,8 @@ class ContextualBanditTests: XCTestCase {
 
     func testTrackingCallbackReceivesBanditEnrichedResult() {
         var tracked: [(Experiment, ExperimentResult)] = []
-        // `ExperimentHelper.shared` dedupes tracking per
-        // (hashAttribute, hashValue, experimentKey, variationId) for the lifetime of the process,
-        // so this test needs an experiment key and user id no other test in the suite uses.
+        // Each evaluation context below gets its own exposure history, so the key and user id
+        // need not be unique; they stay distinctive for readability.
         let rule: [String: Any] = [
             "id": "rule-1",
             "key": "bandit-tracking-experiment",

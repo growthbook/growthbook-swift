@@ -83,7 +83,7 @@ final class GrowthBookPluginIntegrationTests: XCTestCase {
     func testPluginReceivesOnExperimentViewed() {
         let plugin = MockPlugin()
         let sdk = makeSDK(plugins: [plugin])
-        // UUID key avoids ExperimentHelper deduplication across test runs
+        // UUID key kept for readability; exposure history is per SDK instance now
         let exp = Experiment(key: "plugin-exp-\(UUID().uuidString)", variations: [JSON(0), JSON(1)], coverage: 1.0)
         sdk.run(experiment: exp)
         XCTAssertEqual(plugin.experimentCallCount, 1)
