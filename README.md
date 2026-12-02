@@ -177,7 +177,7 @@ func setEncryptedFeatures(encryptedString: String, encryptionKey: String, subtle
   | `["tags": ["a"]]` | `["tags": ["b"]]` | `["tags": ["b"]]` | `["tags": ["a", "b"]]` |
   | `["user": ["id": 1, "name": "Alice"]]` | `["user": ["name": "Bob"]]` | `["user": ["name": "Bob"]]` | `["user": ["id": 1, "name": "Bob"]]` |
 
-  In remote-eval mode all three trigger a fresh remote evaluation, since attributes are part of the evaluation request (except under `stableSession` once the session is established).
+  In remote-eval mode all three trigger a fresh remote evaluation, since attributes are part of the evaluation request — when the attributes actually change, or when the last remote evaluation failed, so re-setting the same values is free in the normal case and retries after a failure (except under `stableSession` once the session is established).
 
 ```swift
 sdkInstance.setAttributes(attributes: ["id": "1"])

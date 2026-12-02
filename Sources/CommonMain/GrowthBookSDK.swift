@@ -534,6 +534,9 @@ protocol GrowthBookProtocol: AnyObject {
     /// True once the session's initial features have been applied.
     /// Set once and never reset — used as the stableSession latch.
     private var sessionEstablished: Bool = false
+    /// Whether the last remote evaluation failed, so the results in use are for older inputs.
+    /// Re-setting the same attributes then retries instead of being skipped as unchanged.
+    private var remoteEvalFailed = false
     /// True once the session's contextual bandit definitions have been applied.
     ///
     /// Bandits need a latch of their own rather than reusing `sessionEstablished`: on a network
@@ -875,6 +878,7 @@ protocol GrowthBookProtocol: AnyObject {
 
     @objc public func featuresFetchedSuccessfully(features: [String: Feature], isRemote: Bool) {
         withLock {
+            if isRemote { remoteEvalFailed = false }
             let stableSession = contextManager.getGlobalConfig().stableSession
 
             // In stableSession mode, block every update once the session is established.
@@ -924,7 +928,11 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
-    func featuresFetchFailed(error: SDKError, isRemote: Bool) {}
+    func featuresFetchFailed(error: SDKError, isRemote: Bool) {
+        withLock {
+            if isRemote && contextManager.getGlobalConfig().remoteEval { remoteEvalFailed = true }
+        }
+    }
 
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) {
         withLock {
@@ -1258,13 +1266,34 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     /// Side effects of an attribute change, shared by the attribute setters. Sticky buckets are
-    /// refreshed as before. Remote eval is refetched only when the attributes actually differ: the
-    /// JS SDK keys its remote-eval cache on the attributes, so setting the same values again is
-    /// served from the fresh cache there, and apps commonly re-set attributes on every screen.
+    /// refreshed as before. Remote eval is refetched when the attributes actually differ, or when
+    /// the last remote evaluation failed: the JS SDK keys its remote-eval cache on the attributes,
+    /// so setting the same values again is served from the cache there — and, after a failure,
+    /// finds no cache entry and fetches. Apps commonly re-set attributes on every screen.
     private func attributesDidChange(from previous: JSON) {
         refreshStickyBucketService()
-        if contextManager.getEvaluationData().attributes != previous {
+        guard contextManager.getGlobalConfig().remoteEval else { return }
+        if remoteEvalFailed || !Self.sameJSON(contextManager.getEvaluationData().attributes, previous) {
             refreshForRemoteEval()
+        }
+    }
+
+    /// Deep equality that, unlike JSON's `==` on objects, tells a bool from a number: comparing
+    /// dictionaries goes through `NSDictionary`, where `true == 1`, so `beta: 1` → `beta: true`
+    /// read as unchanged and the remote evaluation kept the old inputs' results.
+    static func sameJSON(_ a: JSON, _ b: JSON) -> Bool {
+        guard a.type == b.type else { return false }
+        switch a.type {
+        case .dictionary:
+            let left = a.dictionaryValue, right = b.dictionaryValue
+            return left.count == right.count && left.allSatisfy { key, value in
+                right[key].map { sameJSON(value, $0) } ?? false
+            }
+        case .array:
+            let left = a.arrayValue, right = b.arrayValue
+            return left.count == right.count && zip(left, right).allSatisfy { sameJSON($0, $1) }
+        default:
+            return a == b
         }
     }
 

@@ -752,6 +752,44 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "team")
     }
 
+    /// A bool and a number are different attribute values — `beta: 1` then `beta: true` must
+    /// refetch. JSON's `==` on objects goes through NSDictionary, where `true == 1`.
+    func testABoolReplacingANumberIsAChange() {
+        let clientKey = "sdk-remote-eval-bool-number"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        sdk.setAttributes(attributes: ["id": "u1", "beta": 1])
+        let before = client.callCount
+
+        sdk.setAttributes(attributes: ["id": "u1", "beta": true])
+
+        XCTAssertEqual(client.callCount, before + 1)
+    }
+
+    /// After a failed remote evaluation, re-setting the same attributes retries: the results in use
+    /// are for the previous inputs. (The JS SDK finds no cache entry after a failure and fetches.)
+    func testReSettingTheSameAttributesAfterAFailureRetries() {
+        let clientKey = "sdk-remote-eval-retry-same"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+
+        client.successResponse = nil
+        client.error = SDKError.failedToLoadData
+        sdk.setAttributes(attributes: ["id": "u2"])           // fails
+        let afterFailure = client.callCount
+        client.error = nil
+        client.successResponse = MockResponse().successResponse
+
+        sdk.setAttributes(attributes: ["id": "u2"])           // same values: retried
+        XCTAssertEqual(client.callCount, afterFailure + 1)
+        sdk.setAttributes(attributes: ["id": "u2"])           // succeeded: skipped again
+        XCTAssertEqual(client.callCount, afterFailure + 1)
+    }
+
     /// Setting the same attributes again is served from the fresh cache, as in the JS SDK, which
     /// keys its remote-eval cache on the attributes. Apps commonly re-set them on every screen.
     func testUnchangedAttributesDoNotRefetchRemoteEval() throws {
