@@ -19,8 +19,6 @@ protocol GrowthBookProtocol: AnyObject {
     var growthBookBuilderModel: GrowthBookModel
 
     private var refreshHandler: CacheRefreshHandler?
-    /// Interval for `startPolling()`. nil until `setPollingInterval` is called.
-    private var pollingInterval: TimeInterval?
     private var networkDispatcher: NetworkProtocol = CoreNetworkClient()
     private var cachingManager: CachingLayer
     private var ttlSeconds: Int
@@ -174,7 +172,7 @@ protocol GrowthBookProtocol: AnyObject {
     ///
     /// - Parameter seconds: interval between refreshes. Zero or less leaves polling off.
     @objc public func setPollingInterval(seconds: TimeInterval) -> GrowthBookBuilder {
-        self.pollingInterval = seconds
+        growthBookBuilderModel.pollingInterval = seconds
         return self
     }
 
@@ -476,7 +474,7 @@ protocol GrowthBookProtocol: AnyObject {
         return GrowthBookSDK(contextManager: contextManager, refreshHandler: refreshHandler, logLevel: growthBookBuilderModel.logLevel, networkDispatcher: networkDispatcher, features: preloadedFeatures, cachingManager: cachingManager, ttlSeconds: ttlSeconds,
                              preloadedSavedGroupsUnreadable: savedGroupsUnreadable,
                              preloadedContextualBanditsUnreadable: contextualBanditsUnreadable,
-                             pollingInterval: pollingInterval)
+                             pollingInterval: growthBookBuilderModel.pollingInterval)
     }
 
     /// Extracts the `contextualBandits` section from a preloaded (offline-mode) payload, decrypting

@@ -80,6 +80,21 @@ class PollingTests: XCTestCase {
         XCTAssertFalse(sdk.isPolling)
     }
 
+    /// Every other builder option lives in `GrowthBookModel`, so an app that configures the SDK
+    /// through the model must be able to set the interval there too.
+    func testTheIntervalCanBeSetThroughTheModel() {
+        let model = GrowthBookModel(apiHost: apiHost, clientKey: clientKey, pollingInterval: 60)
+        let cache = CachingManager(apiKey: UUID().uuidString)
+        defer { cache.clearCache() }
+        let sdk = GrowthBookBuilder(growthBookBuilderModel: model,
+                                    networkDispatcher: CountingNetworkClient(response: MockResponse().successResponse),
+                                    cachingManager: cache)
+            .initializer()
+
+        XCTAssertTrue(sdk.startPolling(), "the model's interval must reach startPolling()")
+        sdk.stopPolling()
+    }
+
     func testStartingTwiceDoesNotStartASecondLoop() {
         let sdk = makeSDK(network: MockNetworkClient(successResponse: MockResponse().successResponse, error: nil),
                           pollingInterval: 60)
