@@ -283,6 +283,12 @@ class FeaturesViewModel {
         // stream a proxy silently drops is exactly the case polling exists for, and constructing
         // one says nothing about whether it will ever deliver. The reference SDK retires its
         // poller from the same point, `onopen`.
+        //
+        // Known limit: a proxy that answers 200 and then holds the body pauses polling for as long
+        // as it holds the connection. Pausing on the first event instead was considered and
+        // rejected: the server need not send one until features change, so a healthy, quiet
+        // stream would poll alongside it for the whole session — doubling requests in the common
+        // case to cover a rare one.
         streamingUpdate.onConnect { [weak self, weak streamingUpdate] in
             guard let self, self.isCurrentStream(streamingUpdate) else { return }
             self.streamDidOpen()

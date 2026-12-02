@@ -457,6 +457,8 @@ Notes:
   the loop, and one that drops resumes it — whether the stream has given up or is only waiting to
   reconnect, since a stream blocked by a proxy retries indefinitely and never delivers.
   `stopPolling()` ends polling whether it is running or paused; it does not touch the stream.
+  One case this doesn't cover: a proxy that answers 200 and then holds the response keeps polling
+  paused for as long as it holds the connection, as in the JS SDK.
 - `startPolling()` returns `false` when no interval was configured or a loop is already running,
   and also while the stream is open. In that last case the request is kept: polling starts by
   itself if the stream drops, and `isPolling` reports whether the loop is running right now.
