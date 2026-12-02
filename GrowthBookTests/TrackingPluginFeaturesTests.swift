@@ -176,6 +176,43 @@ final class TrackingPluginFeaturesTests: XCTestCase {
         XCTAssertEqual(recorder.events.count, 1)
     }
 
+    /// The nested test above only proves anything if an object attribute gives an identity: two
+    /// different users nested under it must not collapse into one.
+    func testAnObjectAttributeConfiguredAsTheIdentityTellsUsersApart() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: ["user"], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["user": ["id": "A"]]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["user": ["id": "B"]]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2)
+    }
+
+    /// A numeric id and its string form are the same user, as bucketing treats them; the ingest
+    /// envelope already writes identifiers as strings.
+    func testANumericIdAndItsStringFormAreTheSameUser() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": 123]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "123"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// A plugin that builds the event itself, without saying which attributes identify the user,
+    /// gets the tracking plugin's default identity rather than none — none was the bug.
+    func testTheEventsOwnInitialiserDefaultsToTheStandardIdentity() {
+        let result = featureResult()
+        let a = FeatureEvaluatedEvent(featureKey: "my-flag", result: result, attributes: JSON(["id": "A"]))
+        let b = FeatureEvaluatedEvent(featureKey: "my-flag", result: result, attributes: JSON(["id": "B"]))
+        XCTAssertNotEqual(a.dedupeKey, b.dedupeKey)
+    }
+
     /// The reason the key is narrowed to the identifying attributes rather than taking the whole
     /// map. `sessionCount`, `appVersion`, `lastSeen` move on their own; keying on all of them
     /// would re-report every feature on every move — the same churn that keeps exposures off the

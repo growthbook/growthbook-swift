@@ -21,6 +21,10 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         public let batchTimeout: TimeInterval
         /// How many recent event keys to remember when suppressing duplicates. Zero turns
         /// deduplication off and sends every evaluation.
+        ///
+        /// Feature evaluations are keyed per user (see `dedupeKeyAttributes`), so an app that
+        /// evaluates for many users fills the cache faster, and an evicted key is sent again
+        /// for a user who is still active. Raise it if one process sees many users.
         public let dedupeCacheSize: Int
         /// Attributes that identify *who* a feature evaluation belongs to, and the only ones that
         /// enter its dedupe key.
@@ -43,8 +47,12 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         /// are skipped, so an app that only sets `id` keys on `id` alone. `session_id` and
         /// `page_id` are left out because they do move. An app keyed on anything else — `userId`,
         /// `accountId`, any camelCase spelling — must add it here, since none of those match the
-        /// default and its users would collapse into one again. Empty means no identity in the
-        /// key at all, which is what the single-user reference SDK does by default.
+        /// default and its users would collapse into one again. Matching is exact and
+        /// case-sensitive — `ID` or `Id` don't match `id` — and only top-level attributes count,
+        /// so an identifier nested under an object (`user.id`) gives no identity either. The
+        /// plugin logs a warning once if none of these is present on a feature evaluation.
+        /// Empty means no identity in the key at all, which is what the single-user reference SDK
+        /// does by default.
         public let dedupeKeyAttributes: [String]
         /// When false, feature evaluations stop being reported. Experiment exposures and events
         /// raised through `logEvent` are unaffected — an app that only needs exposures can drop
@@ -208,8 +216,22 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         guard config.enableFeatureUsageEvents else { return }
         queue.async {
             guard self.isInitialized else { return }
+            self.warnOnceIfNoIdentity(attributes ?? JSON([:]))
             self.enqueue(.featureEvaluated(FeatureEvaluatedEvent(featureKey: featureKey, result: result, attributes: attributes ?? JSON([:]), dedupeKeyAttributes: self.config.dedupeKeyAttributes)))
         }
+    }
+
+    /// Logged at most once per plugin, from `queue`. A misconfigured identity — `userId` where the
+    /// default expects `id` — otherwise stays silent while every user collapses into one.
+    private var warnedNoIdentity = false
+
+    private func warnOnceIfNoIdentity(_ attributes: JSON) {
+        guard !warnedNoIdentity, !config.dedupeKeyAttributes.isEmpty else { return }
+        guard !config.dedupeKeyAttributes.contains(where: { attributes[$0].type != .null && attributes[$0].type != .unknown }) else { return }
+        warnedNoIdentity = true
+        logger.warning("GrowthBookTrackingPlugin: none of dedupeKeyAttributes \(config.dedupeKeyAttributes) is set on the " +
+                       "evaluated attributes, so feature usage from different users is deduplicated together. " +
+                       "Add the attribute that identifies your users (matching is exact and case-sensitive).")
     }
 
     public func logEvent(eventName: String, properties: JSON?, attributes: JSON?) {
