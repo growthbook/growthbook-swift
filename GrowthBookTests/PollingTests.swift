@@ -292,6 +292,42 @@ class PollingTests: XCTestCase {
         XCTAssertTrue(network.sawPost, "Remote eval posts its attributes")
     }
 
+    /// A setter that changes the remote-eval inputs supersedes the poll round in flight, and #209
+    /// drops a superseded reply without reporting it. The round's completion must still arrive —
+    /// with the newer request's outcome — or the next round is never armed and polling stops
+    /// silently while `isPolling` keeps saying true.
+    func testASetterOverlappingAPollRoundDoesNotStallTheLoop() {
+        let network = HeldPostNetworkClient()
+        let builder = GrowthBookBuilder(
+            apiHost: apiHost,
+            clientKey: clientKey,
+            encryptionKey: nil,
+            attributes: ["id": "user-1"],
+            trackingCallback: { _, _ in },
+            refreshHandler: nil,
+            backgroundSync: false,
+            remoteEval: true,
+            ttlSeconds: 60
+        )
+        .setNetworkDispatcher(networkDispatcher: network)
+        _ = builder.setPollingInterval(seconds: 0.05)
+        let sdk = builder.initializer()
+        waitUntil(network.heldCount == 1)  // init's own request
+
+        XCTAssertTrue(sdk.startPolling())
+        waitUntil(network.heldCount == 2)
+        XCTAssertEqual(network.heldCount, 2, "the first poll round is in flight")
+
+        sdk.setForcedVariations(forcedVariations: ["exp": 1])  // supersedes the round
+        XCTAssertEqual(network.heldCount, 3)
+
+        network.reply(to: 1)  // the poll round's reply: superseded, dropped
+        network.reply(to: 2)  // the setter's reply settles it
+        waitUntil(network.heldCount >= 4)
+        sdk.stopPolling()
+        XCTAssertGreaterThanOrEqual(network.heldCount, 4, "the loop must arm the next round")
+    }
+
     /// A poll round must ask for exactly what a manual refresh asks for. The loop used to build its
     /// own copy of the remote-eval payload, and that copy kept sending the bare attributes after
     /// the real one started carrying the resolved remote saved group ids.
@@ -579,5 +615,26 @@ private final class CountingNetworkClient: NetworkProtocol {
 
     func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (Error) -> Void) {
         consumeGETRequest(url: url, successResult: successResult, errorResult: errorResult)
+    }
+}
+
+/// Holds each remote-eval POST until the test replies to it, so a setter can overlap a poll round.
+private final class HeldPostNetworkClient: NetworkProtocol {
+    private let lock = NSLock()
+    private var held: [(Data) -> Void] = []
+
+    var heldCount: Int { lock.lock(); defer { lock.unlock() }; return held.count }
+
+    func reply(to index: Int) {
+        lock.lock(); let success = held[index]; lock.unlock()
+        success(MockResponse().successResponse.data(using: .utf8) ?? Data())
+    }
+
+    func consumeGETRequest(url: String, successResult: @escaping (Data) -> Void, errorResult: @escaping (Error) -> Void) {
+        consumePOSTRequest(url: url, params: [:], successResult: successResult, errorResult: errorResult)
+    }
+
+    func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (Error) -> Void) {
+        lock.lock(); held.append(successResult); lock.unlock()
     }
 }
