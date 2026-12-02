@@ -1200,7 +1200,9 @@ protocol GrowthBookProtocol: AnyObject {
         withLock { contextManager.getEvaluationData().remoteGroupIds }
     }
 
-    /// The setAttributes method replaces the Map of user attributes that are used to assign variations
+    /// The setAttributes method replaces the Map of user attributes that are used to assign variations.
+    /// In remote-eval mode this triggers a fresh remote evaluation, except under stableSession once
+    /// the session is established (see `refreshForRemoteEval`).
     /// - Parameter attributes: Any
     @objc public func setAttributes(attributes: Any) {
         withLock {
@@ -1208,10 +1210,13 @@ protocol GrowthBookProtocol: AnyObject {
                 data.attributes = JSON(attributes)
             }
             self.refreshStickyBucketService()
+            self.refreshForRemoteEval()
         }
     }
 
-    /// Merges the provided user attributes with the existing ones.
+    /// Merges the provided user attributes with the existing ones. In remote-eval mode this
+    /// triggers a fresh remote evaluation, except under stableSession once the session is
+    /// established (see `refreshForRemoteEval`).
     /// - Throws: `SwiftyJSON.Error.wrongType` if the top-level JSON types differ
     @objc public func appendAttributes(attributes: Any) throws {
         try withLock {
@@ -1221,6 +1226,7 @@ protocol GrowthBookProtocol: AnyObject {
                 data.attributes = updatedAttributes
             }
             refreshStickyBucketService()
+            refreshForRemoteEval()
         }
     }
 

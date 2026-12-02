@@ -617,4 +617,79 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         let roles = sdkInstance.getGBContext().attributes["user"]["roles"].arrayValue.map { $0.stringValue }
         XCTAssertEqual(roles, ["admin", "editor", "viewer"])
     }
+
+    // MARK: - Attribute changes in remote-eval mode
+
+    private func makeRemoteEvalSDK(clientKey: String, client: MockNetworkClient, stableSession: Bool = false) -> GrowthBookSDK {
+        GrowthBookBuilder(apiHost: testApiHost,
+                          clientKey: clientKey,
+                          attributes: ["id": "u1"],
+                          trackingCallback: { _, _ in },
+                          backgroundSync: false,
+                          remoteEval: true)
+            .setStableSession(stableSession)
+            .setNetworkDispatcher(networkDispatcher: client)
+            .initializer()
+    }
+
+    /// Attributes are part of the remote-eval payload, so changing them must refetch even while
+    /// the cached evaluation is fresh, and the request must carry the new attributes.
+    func testAttributeSettersRefetchRemoteEvalWhileTheCacheIsFresh() throws {
+        let clientKey = "sdk-remote-eval-attributes"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = AttributeCapturingPostClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        XCTAssertEqual(client.callCount, 1)
+
+        sdk.refreshCache()
+        XCTAssertEqual(client.callCount, 1, "the periodic refresh honors the cache TTL")
+
+        sdk.setAttributes(attributes: ["id": "u2"])
+        XCTAssertEqual(client.callCount, 2)
+        XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
+
+        try sdk.appendAttributes(attributes: ["plan": "pro"])
+        XCTAssertEqual(client.callCount, 3)
+        XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
+        XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "pro")
+    }
+
+    /// Under stableSession the result of a refetch couldn't be applied, so attribute changes
+    /// don't send one once the session is established, like the other setters.
+    func testStableSessionAttributeSettersDoNotRefetchRemoteEval() throws {
+        let clientKey = "sdk-remote-eval-attributes-stable"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client, stableSession: true)
+        XCTAssertEqual(client.callCount, 1)
+
+        sdk.setAttributes(attributes: ["id": "u2"])
+        try sdk.appendAttributes(attributes: ["plan": "pro"])
+        XCTAssertEqual(client.callCount, 1)
+    }
+
+    /// A merge that throws leaves the attributes unchanged, so there is nothing to refetch.
+    func testFailedAppendAttributesDoesNotRefetchRemoteEval() {
+        let clientKey = "sdk-remote-eval-attributes-throw"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        XCTAssertEqual(client.callCount, 1)
+
+        XCTAssertThrowsError(try sdk.appendAttributes(attributes: ["not", "a", "map"]))
+        XCTAssertEqual(client.callCount, 1)
+    }
+}
+
+/// Records the attributes of each remote-eval POST, then answers like `MockNetworkClient`.
+private class AttributeCapturingPostClient: MockNetworkClient {
+    var postedAttributes: [[String: Any]] = []
+
+    override func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+        postedAttributes.append(params["attributes"] as? [String: Any] ?? [:])
+        super.consumePOSTRequest(url: url, params: params, successResult: successResult, errorResult: errorResult)
+    }
 }
