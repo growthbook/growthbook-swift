@@ -843,7 +843,13 @@ protocol GrowthBookProtocol: AnyObject {
         withLock { featureVM.stopPolling() }
     }
 
-    /// Whether a poll loop is currently running. False while an open stream has it paused.
+    /// Whether a poll loop is currently running.
+    ///
+    /// False both when polling is stopped and when an open stream has it paused, and only the
+    /// first needs `startPolling()` again. On returning to the foreground there is no need to tell
+    /// them apart: call `startPolling()` either way. It starts a stopped loop, and for a paused one
+    /// it only logs and returns false — the request is kept and the loop comes back when the
+    /// stream drops.
     @objc public var isPolling: Bool {
         withLock { featureVM.isPolling }
     }

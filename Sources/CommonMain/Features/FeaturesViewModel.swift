@@ -320,6 +320,12 @@ class FeaturesViewModel {
     
     deinit {
         sseHandler?.disconnect()
+        // Explicit rather than left to release: a round in flight holds the timer until its
+        // network callback returns, and that round's completion must find nothing to rearm.
+        pollLock.lock()
+        let timer = pausePollingLocked()
+        pollLock.unlock()
+        timer?.cancel()
     }
 
     /// Reads the cache. `isRemote` is passed to the features callbacks only: saved groups and
