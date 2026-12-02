@@ -547,6 +547,11 @@ protocol GrowthBookProtocol: AnyObject {
     var cachingManager: CachingLayer
 
     private let lock = NSRecursiveLock()
+    /// How many `withLock` frames the thread holding `lock` is inside. Guarded by `lock`.
+    private var lockDepth = 0
+    /// Subscriber notifications queued while the lock was held, run by the outermost `withLock`
+    /// once it has released the lock. Guarded by `lock`.
+    private var subscriberOutbox: [() -> Void] = []
     /// True once the session's initial features have been applied.
     /// Set once and never reset — used as the stableSession latch.
     private var sessionEstablished: Bool = false
@@ -771,10 +776,32 @@ protocol GrowthBookProtocol: AnyObject {
         withLock(body)
     }
 
+    /// Runs `body` under the SDK lock. Subscriber notifications queued meanwhile (see
+    /// `notifySubscribers`) run after the outermost call has released the lock, on the same thread.
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
-        defer { lock.unlock() }
+        lockDepth += 1
+        defer {
+            lockDepth -= 1
+            var deliveries: [() -> Void] = []
+            if lockDepth == 0 {
+                deliveries = subscriberOutbox
+                subscriberOutbox = []
+            }
+            lock.unlock()
+            deliveries.forEach { $0() }
+        }
         return try body()
+    }
+
+    /// Queues `notification` to run once the SDK lock is released. Must be called under the lock.
+    ///
+    /// Subscribers used to be called while it was held. Since feature reads started reporting to
+    /// them, that happens on any `getFeatureValue` / `isOn` that changes an assignment, and a
+    /// subscriber doing `DispatchQueue.main.sync` from a background evaluation while the main thread
+    /// waited in `getFeatureValue` deadlocked.
+    private func notifySubscribers(_ notification: @escaping () -> Void) {
+        subscriberOutbox.append(notification)
     }
 
     /// Manually Refresh Cache
@@ -865,12 +892,16 @@ protocol GrowthBookProtocol: AnyObject {
             let previous = lastAssignments[experiment.key]?.result
             lastAssignments[experiment.key] = (experiment, result)
 
+            // A different hash value is a different user, so the assignment is new to them even
+            // when the variation is the same. The JS SDK compares participation and variation only.
             let changed = previous == nil
                 || previous!.inExperiment != result.inExperiment
                 || previous!.variationId != result.variationId
+                || previous!.valueHash != result.valueHash
             guard changed, !subscriptions.isEmpty else { return }
 
-            subscriptions.forEach { $0(experiment, result) }
+            let subscribers = subscriptions
+            notifySubscribers { subscribers.forEach { $0(experiment, result) } }
         }
     }
 
@@ -884,17 +915,50 @@ protocol GrowthBookProtocol: AnyObject {
     /// The JS SDK has the same gap and answers it with `getAllResults()`, which this SDK does not
     /// have. Replaying here answers the same question without adding an API whose result is stale
     /// the moment it is returned.
+    ///
+    /// The catch-up runs before `subscribe` returns, on the calling thread, after the SDK lock is
+    /// released — so an object that subscribes from its own initialiser is called back before that
+    /// initialiser finishes. It covers assignments made by feature rules for the current user, for
+    /// features still in the payload; experiments run directly with `run(experiment:)` are not
+    /// recorded and so not replayed.
     @objc public func subscribe(_ result: @escaping ExperimentRunCallback) {
         withLock {
             self.subscriptions.append(result)
 
             // Only the new subscriber is caught up; the others have already heard these.
             // Sorted so the order is the same on every run rather than the dictionary's.
-            for key in self.lastAssignments.keys.sorted() {
-                guard let assignment = self.lastAssignments[key] else { continue }
-                result(assignment.experiment, assignment.result)
+            let replay = self.assignmentsInForce()
+            notifySubscribers { [weak self] in
+                for (experiment, assignment) in replay {
+                    // A subscriber that reads a feature from its callback can change an assignment
+                    // further down this list, and it hears the new one as it happens. Handing it
+                    // the snapshot's older one afterwards would report a stale assignment.
+                    guard let self, self.withLock({ self.lastAssignments[experiment.key]?.result === assignment }) else { continue }
+                    result(experiment, assignment)
+                }
             }
         }
+    }
+
+    /// The recorded assignments that still apply, sorted by experiment key. An assignment belongs
+    /// to the user it was made for — after `setAttributes` switches user, the previous user's would
+    /// otherwise be replayed — and to a feature still in the payload. Entries that no longer apply
+    /// are dropped. Must be called under the lock.
+    private func assignmentsInForce() -> [(Experiment, ExperimentResult)] {
+        let features = contextManager.getEvaluationData().features
+        let attributes = contextManager.getEvalContext().userContext.attributes
+        var inForce: [(Experiment, ExperimentResult)] = []
+        for key in lastAssignments.keys.sorted() {
+            guard let (experiment, result) = lastAssignments[key] else { continue }
+            if let featureId = result.featureId, features[featureId] == nil {
+                lastAssignments[key] = nil   // the feature left the payload
+                continue
+            }
+            let currentValue = Utils.hashableValue(attributes[result.hashAttribute ?? "id"]) ?? ""
+            guard currentValue == (result.valueHash ?? "") else { continue }   // another user's
+            inForce.append((experiment, result))
+        }
+        return inForce
     }
 
     /// Remove all experiment callback functions.
@@ -1230,7 +1294,8 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func run(experiment: Experiment) -> ExperimentResult {
         withLock {
             let result = _runExperiment(experiment: experiment)
-            self.subscriptions.forEach { $0(experiment, result) }
+            let subscribers = self.subscriptions
+            notifySubscribers { subscribers.forEach { $0(experiment, result) } }
             return result
         }
     }

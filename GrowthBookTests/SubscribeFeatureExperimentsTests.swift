@@ -34,6 +34,21 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         sdk.getFeatureValue(feature: featureKey, default: JSON("none"))
     }
 
+    /// Replaces the SDK's features, as a refresh would.
+    private func setFeatures(_ sdk: GrowthBookSDK, _ json: String) throws {
+        let features = try JSONDecoder().decode(Features.self, from: json.data(using: .utf8)!)
+        sdk.featuresFetchedSuccessfully(features: features, isRemote: true)
+    }
+
+    /// A feature with one experiment rule split evenly, as JSON for `setFeatures`.
+    private func experimentFeature(_ featureKey: String, _ experimentKey: String, weights: String = "0.5,0.5") -> String {
+        """
+        "\(featureKey)":{"defaultValue":"off","rules":[
+            {"key":"\(experimentKey)","variations":["a","b"],"weights":[\(weights)],"coverage":1}
+        ]}
+        """
+    }
+
     // MARK: - A subscriber that arrives after the assignment
 
     /// On Apple platforms the screen that cares about a flag is built well after the first
@@ -65,6 +80,117 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         sdk.subscribe { _, _ in received += 1 }
 
         XCTAssertEqual(received, 1, "The assignment made at launch has to reach the first subscriber")
+    }
+
+    // MARK: - Which recorded assignments are replayed
+
+    /// An assignment belongs to the user it was made for. After `setAttributes` switches user, a
+    /// screen that subscribes must not be handed the previous user's assignment.
+    func testAnotherUsersAssignmentIsNotReplayed() {
+        let sdk = makeSDK(experimentKey: "user-switch-\(UUID().uuidString)", userId: "user-a")
+        evaluate(sdk)
+
+        sdk.setAttributes(attributes: ["id": "user-b"])
+        var received = 0
+        sdk.subscribe { _, _ in received += 1 }
+
+        XCTAssertEqual(received, 0, "user-a's assignment must not be replayed to user-b's screen")
+    }
+
+    /// For a new user an assignment is new even when the variation happens to be the same, so it
+    /// is reported. (The JS SDK compares participation and variation only.)
+    func testANewUserInTheSameVariationIsReported() {
+        let experimentKey = "same-variation-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: experimentKey, userId: "user-a")
+        let variationA = evaluate(sdk)
+        // A second user who lands in the same variation.
+        let userB = (0..<200).map { "user-b-\($0)" }.first {
+            evaluate(makeSDK(experimentKey: experimentKey, userId: $0)) == variationA
+        }!
+
+        var received = 0
+        sdk.subscribe { _, _ in received += 1 }   // caught up with user-a's assignment
+        sdk.setAttributes(attributes: ["id": userB])
+        evaluate(sdk)
+
+        XCTAssertEqual(received, 2, "user-b's assignment is new to user-b")
+    }
+
+    /// An experiment whose feature left the payload is not replayed for the rest of the session.
+    func testAnAssignmentWhoseFeatureWasRemovedIsNotReplayed() throws {
+        let sdk = makeSDK(experimentKey: "removed-\(UUID().uuidString)")
+        evaluate(sdk)
+
+        try setFeatures(sdk, #"{"other":{"defaultValue":true}}"#)
+        var received = 0
+        sdk.subscribe { _, _ in received += 1 }
+
+        XCTAssertEqual(received, 0)
+    }
+
+    /// A subscriber reading a feature from its catch-up callback can change an assignment further
+    /// down the replay list. It hears the new assignment as it happens and must not then be handed
+    /// the older one from the snapshot.
+    func testTheReplayDoesNotHandOverAnAssignmentThatChangedDuringIt() throws {
+        let first = "replay-1-\(UUID().uuidString)", second = "replay-2-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: first)
+        try setFeatures(sdk, "{\(experimentFeature("f1", first)),\(experimentFeature("f2", second, weights: "1,0"))}")
+        evaluate(sdk, "f1")
+        evaluate(sdk, "f2")   // records variation "a" for the second experiment
+        // The second experiment now assigns everyone to "b"; nothing has re-read it yet.
+        try setFeatures(sdk, "{\(experimentFeature("f1", first)),\(experimentFeature("f2", second, weights: "0,1"))}")
+
+        var seen: [(String, Int)] = []
+        sdk.subscribe { experiment, result in
+            seen.append((experiment.key, result.variationId))
+            if experiment.key == first { _ = sdk.getFeatureValue(feature: "f2", default: JSON("none")) }
+        }
+
+        let forSecond = seen.filter { $0.0 == second }.map { $0.1 }
+        XCTAssertEqual(forSecond, [1], "only the new assignment, not the stale one after it")
+    }
+
+    // MARK: - Subscribers run outside the SDK lock
+
+    /// Subscribers are called after the SDK lock is released. One that waits on a thread which is
+    /// itself calling into the SDK — `DispatchQueue.main.sync` while the main thread evaluates —
+    /// deadlocked when it was called under the lock, and feature reads now report to subscribers.
+    func testSubscribersAreCalledOutsideTheSDKLock() {
+        let sdk = makeSDK(experimentKey: "lock-\(UUID().uuidString)")
+        var otherThreadGotTheLock: [Bool] = []
+        sdk.subscribe { _, _ in
+            let done = DispatchSemaphore(value: 0)
+            Thread { _ = sdk.isOn(feature: "exp-feature"); done.signal() }.start()
+            otherThreadGotTheLock.append(done.wait(timeout: .now() + 2) == .success)
+        }
+
+        evaluate(sdk)                                          // a feature read that reports
+        _ = sdk.run(experiment: Experiment(key: "direct-lock", variations: [0, 1]))   // a direct run
+        sdk.subscribe { _, _ in }                              // (no replay to the first one)
+
+        XCTAssertEqual(otherThreadGotTheLock, [true, true])
+    }
+
+    // MARK: - Prerequisites
+
+    /// An experiment on a prerequisite feature is reported when a dependent feature is read, even
+    /// though the app never read the prerequisite. The JS SDK does the same: it evaluates the parent
+    /// with the same context, and its experiment reaches `onExperimentEval`.
+    func testAnExperimentOnAPrerequisiteIsReported() throws {
+        let parentExperiment = "parent-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: "unused-\(UUID().uuidString)")
+        try setFeatures(sdk, """
+        {\(experimentFeature("parent", parentExperiment)),
+         "child":{"defaultValue":false,"rules":[
+            {"parentConditions":[{"id":"parent","condition":{"value":{"$exists":true}}}],"force":true}
+         ]}}
+        """)
+
+        var reported: [String] = []
+        sdk.subscribe { experiment, _ in reported.append(experiment.key) }
+        _ = sdk.isOn(feature: "child")
+
+        XCTAssertEqual(reported, [parentExperiment])
     }
 
     /// A subscriber reading the feature whose assignment just changed is the natural reaction to
