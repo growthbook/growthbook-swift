@@ -240,6 +240,30 @@ class PollingTests: XCTestCase {
         vm.stopPolling()
     }
 
+    /// When a stream is replaced, the old handler's callbacks can land after the new stream has
+    /// opened. They must not mark it closed — polling would then run alongside a live stream.
+    func testAReplacedStreamsCallbacksDoNotTouchTheCurrentOne() {
+        let vm = makeViewModel()
+        let old = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        let current = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        vm.sseHandler = current
+
+        XCTAssertTrue(vm.startPolling(interval: 60) { $0(nil) })
+        deliverResponse(statusCode: 200, to: current)
+        waitUntil(vm.isStreamOpen)
+
+        // The old stream's cancellation, then a drop, both arriving late.
+        old.handleStreamCompletion(statusCode: nil, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        drop(old, statusCode: nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+
+        XCTAssertTrue(vm.isStreamOpen, "a replaced stream's callbacks must not close the current one")
+        XCTAssertFalse(vm.isPolling, "polling must stay paused while the current stream is open")
+        vm.stopPolling()
+        vm.sseHandler = nil
+        current.disconnect()
+    }
+
     /// `stopPolling()` withdraws the request, so a later drop does not bring the loop back.
     func testStoppingWhileTheStreamIsOpenKeepsPollingOff() {
         let vm = makeViewModel()

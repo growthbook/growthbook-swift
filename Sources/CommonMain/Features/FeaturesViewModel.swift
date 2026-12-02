@@ -272,8 +272,9 @@ class FeaturesViewModel {
         // stream a proxy silently drops is exactly the case polling exists for, and constructing
         // one says nothing about whether it will ever deliver. The reference SDK retires its
         // poller from the same point, `onopen`.
-        streamingUpdate.onConnect { [weak self] in
-            self?.streamDidOpen()
+        streamingUpdate.onConnect { [weak self, weak streamingUpdate] in
+            guard let self, self.isCurrentStream(streamingUpdate) else { return }
+            self.streamDidOpen()
         }
 
         // Any drop hands back to polling, if it was asked for (see `streamDidClose`). Beyond that
@@ -281,9 +282,10 @@ class FeaturesViewModel {
         // back. Once it gives up, streaming is over for this instance and nothing else reports it,
         // which would otherwise leave features silently frozen — so log that much. A cancelled task
         // is our own `disconnect()` (or deinit) and is not a failure.
-        streamingUpdate.onDisconnect { [weak self] statusCode, willReconnect, error in
+        streamingUpdate.onDisconnect { [weak self, weak streamingUpdate] statusCode, willReconnect, error in
+            guard let self, self.isCurrentStream(streamingUpdate) else { return }
             let cancelled = error?.domain == NSURLErrorDomain && error?.code == NSURLErrorCancelled
-            self?.streamDidClose(deliberate: cancelled)
+            self.streamDidClose(deliberate: cancelled)
 
             guard willReconnect != true, !cancelled else { return }
 
@@ -291,6 +293,15 @@ class FeaturesViewModel {
             logger.error("Streaming stopped and will not reconnect: \(reason)")
         }
         return streamingUpdate
+    }
+
+    /// Whether `handler`'s callbacks still describe this view model's stream. When
+    /// `connectBackgroundSync` replaces a stream, the old handler's cancellation can land after the
+    /// new one has opened; taken at face value it would mark the stream closed and let polling run
+    /// alongside it. With no handler installed — a test driving one it built — any handler counts.
+    private func isCurrentStream(_ handler: SSEHandler?) -> Bool {
+        guard let installed = sseHandler else { return true }
+        return installed === handler
     }
 
     func connectBackgroundSync(sseUrl: String) {
