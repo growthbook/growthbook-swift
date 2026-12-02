@@ -626,7 +626,9 @@ class GrowthBookSDKBuilderTests: XCTestCase {
                           attributes: [:],
                           trackingCallback: { _, _ in },
                           refreshHandler: nil,
-                          backgroundSync: false).initializer()
+                          backgroundSync: false)
+            .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?))
+            .initializer()
     }
 
     func testUpdateAttributesMergesTopLevelKeys() {
@@ -748,6 +750,22 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         XCTAssertEqual(client.callCount, 4)
         XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
         XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "team")
+    }
+
+    /// Setting the same attributes again is served from the fresh cache, as in the JS SDK, which
+    /// keys its remote-eval cache on the attributes. Apps commonly re-set them on every screen.
+    func testUnchangedAttributesDoNotRefetchRemoteEval() throws {
+        let clientKey = "sdk-remote-eval-attributes-unchanged"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        XCTAssertEqual(client.callCount, 1)
+
+        sdk.setAttributes(attributes: ["id": "u1"])
+        try sdk.appendAttributes(attributes: ["id": "u1"])
+        sdk.updateAttributes(attributes: ["id": "u1"])
+        XCTAssertEqual(client.callCount, 1)
     }
 
     /// Under stableSession the result of a refetch couldn't be applied, so attribute changes

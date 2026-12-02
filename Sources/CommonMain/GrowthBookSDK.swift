@@ -1201,16 +1201,16 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     /// The setAttributes method replaces the Map of user attributes that are used to assign variations.
-    /// In remote-eval mode this triggers a fresh remote evaluation, except under stableSession once
-    /// the session is established (see `refreshForRemoteEval`).
+    /// In remote-eval mode a change triggers a fresh remote evaluation, except under stableSession
+    /// once the session is established (see `refreshForRemoteEval`).
     /// - Parameter attributes: Any
     @objc public func setAttributes(attributes: Any) {
         withLock {
+            let previous = contextManager.getEvaluationData().attributes
             self.contextManager.updateEvalData { data in
                 data.attributes = JSON(attributes)
             }
-            self.refreshStickyBucketService()
-            self.refreshForRemoteEval()
+            attributesDidChange(from: previous)
         }
     }
 
@@ -1218,18 +1218,17 @@ protocol GrowthBookProtocol: AnyObject {
     /// merged recursively and arrays are appended (see `JSON.merged(with:)`). This is **not** the
     /// TypeScript SDK's `updateAttributes()`; see `updateAttributes(attributes:)` for that.
     ///
-    /// In remote-eval mode this triggers a fresh remote evaluation, except under stableSession once
-    /// the session is established (see `refreshForRemoteEval`).
+    /// In remote-eval mode a change triggers a fresh remote evaluation, except under stableSession
+    /// once the session is established (see `refreshForRemoteEval`).
     /// - Throws: `SwiftyJSON.Error.wrongType` if the top-level JSON types differ
     @objc public func appendAttributes(attributes: Any) throws {
         try withLock {
-            let evalData = contextManager.getEvaluationData()
-            let updatedAttributes = try evalData.attributes.merged(with: JSON(attributes))
+            let previous = contextManager.getEvaluationData().attributes
+            let updatedAttributes = try previous.merged(with: JSON(attributes))
             contextManager.updateEvalData { data in
                 data.attributes = updatedAttributes
             }
-            refreshStickyBucketService()
-            refreshForRemoteEval()
+            attributesDidChange(from: previous)
         }
     }
 
@@ -1243,20 +1242,28 @@ protocol GrowthBookProtocol: AnyObject {
     /// TypeScript and Kotlin SDKs; the Java SDK removes it). To remove a key, rebuild the map with
     /// `setAttributes(attributes:)`.
     ///
-    /// In remote-eval mode this triggers a fresh remote evaluation, except under stableSession once
-    /// the session is established (see `refreshForRemoteEval`).
+    /// In remote-eval mode a change triggers a fresh remote evaluation, except under stableSession
+    /// once the session is established (see `refreshForRemoteEval`).
     /// - Parameter attributes: the attributes to merge in. Typed as a dictionary rather than `Any`
     ///   like the other setters, because a one-level merge is only defined for a key/value map.
     @objc public func updateAttributes(attributes: [String: Any]) {
         withLock {
-            var merged = contextManager.getEvaluationData().attributes.dictionaryValue
-            for (key, value) in JSON(attributes).dictionaryValue {
-                merged[key] = value
-            }
+            let previous = contextManager.getEvaluationData().attributes
+            let merged = previous.dictionaryValue.merging(JSON(attributes).dictionaryValue) { _, new in new }
             contextManager.updateEvalData { data in
                 data.attributes = JSON(merged)
             }
-            refreshStickyBucketService()
+            attributesDidChange(from: previous)
+        }
+    }
+
+    /// Side effects of an attribute change, shared by the attribute setters. Sticky buckets are
+    /// refreshed as before. Remote eval is refetched only when the attributes actually differ: the
+    /// JS SDK keys its remote-eval cache on the attributes, so setting the same values again is
+    /// served from the fresh cache there, and apps commonly re-set attributes on every screen.
+    private func attributesDidChange(from previous: JSON) {
+        refreshStickyBucketService()
+        if contextManager.getEvaluationData().attributes != previous {
             refreshForRemoteEval()
         }
     }
