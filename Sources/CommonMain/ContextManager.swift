@@ -67,6 +67,10 @@ import Foundation
   /// the bound the oldest exposure is dropped: a sink that arrives that late is unlikely to want
   /// the earliest ones most.
   static let maxDeferredExposures = 1000
+  /// Guards the buffer. Evaluations write it under the SDK lock, but the holding closure also
+  /// escapes through `getGBContext().trackingClosure`, and an app may call that from any thread.
+  private let deferredLock = NSLock()
+  private var warnedDeferredEviction = false
 
   /// The sink evaluation should use: the override when one was installed, otherwise the closure
   /// the SDK was built with — or, when the app supplied none, one that holds the exposure until a
@@ -83,30 +87,49 @@ import Foundation
 
   private func deferExposure(_ experiment: Experiment, _ result: ExperimentResult) {
     let key = ExperimentHelper.dedupeKey(experiment, result)
+    deferredLock.lock()
+    var evicted = false
     if deferredExposures.updateValue((experiment, result), forKey: key) == nil {
       deferredOrder.append(key)
       if deferredOrder.count > Self.maxDeferredExposures {
         deferredExposures[deferredOrder.removeFirst()] = nil
+        evicted = !warnedDeferredEviction
+        warnedDeferredEviction = true
       }
+    }
+    deferredLock.unlock()
+    if evicted {
+      // The evicted exposure is already in the dedup history, so it can never be reported again.
+      logger.warning("More than \(Self.maxDeferredExposures) exposures are held waiting for a tracking callback; " +
+                     "the oldest are being dropped and won't be reported. Call setTrackingCallback, or " +
+                     "discardHeldExposures if the user declined tracking.")
     }
   }
 
   /// Drops every held exposure without delivering it — for when the user declines tracking.
   func discardDeferredExposures() {
+    deferredLock.lock(); defer { deferredLock.unlock() }
     deferredExposures = [:]
     deferredOrder = []
   }
 
   /// Takes the held exposures out of the buffer, oldest first.
   private func takeDeferredExposures() -> [(Experiment, ExperimentResult)] {
+    deferredLock.lock(); defer { deferredLock.unlock() }
     let held = deferredOrder.compactMap { deferredExposures[$0] }
     deferredExposures = [:]
     deferredOrder = []
     return held
   }
 
-  /// Installs a tracking sink after construction, and returns whatever was held for it, oldest
-  /// first, for the caller to deliver once it has released the SDK lock.
+  /// Installs a tracking sink once nothing is held for it, and otherwise returns what is held,
+  /// oldest first, for the caller to deliver once it has released the SDK lock — then call again.
+  ///
+  /// The sink is installed only when the buffer is empty. Until then exposures keep being held,
+  /// so one evaluated on another thread while a batch is being delivered joins the buffer behind
+  /// it rather than reaching the sink first, and the sink is never called from two threads at once
+  /// — every other call to it happens under the SDK lock. The caller loops until it gets an empty
+  /// batch, at which point the sink is in place.
   ///
   /// The held exposures are delivered on install rather than on the next evaluation, because there
   /// may not be one: the dedup history already counts them as reported, so re-evaluating the same
@@ -120,9 +143,11 @@ import Foundation
   /// invalidates it anyway, so no test can tell the difference — but that makes the correctness of
   /// this setter depend on an unrelated method, which is not a property worth relying on.
   func setTrackingClosure(_ closure: @escaping (Experiment, ExperimentResult) -> Void) -> [(Experiment, ExperimentResult)] {
+    let held = takeDeferredExposures()
+    guard held.isEmpty else { return held }
     trackingClosureOverride = closure
     invalidateCache()
-    return takeDeferredExposures()
+    return []
   }
 
   /// Creates a new `EvalContext` from the current configuration and data.

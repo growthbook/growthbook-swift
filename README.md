@@ -424,7 +424,8 @@ NotificationCenter.default.addObserver(
 To enable streaming updates set backgroundSync variable to "true"
 
 ```swift
-var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>, clientKey: <GrowthBook/ClientKey>, attributes: <[String: Any]>, refreshHandler: { error in
+var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>, clientKey: <GrowthBook/ClientKey>, attributes: <[String: Any]>, trackingCallback: { experiment, experimentResult in
+    }, refreshHandler: { error in
     }, backgroundSync: true)
     .initializer()
 ```
@@ -449,7 +450,9 @@ re-evaluation; later evaluations report to it directly.
 **Held exposures and privacy.** Nothing held is sent anywhere unless `setTrackingCallback` is
 called. A held exposure carries the user's hash attribute and value — usually the user id — and is
 kept in memory only, for the life of the SDK instance, up to 1000 distinct exposures (the oldest
-are dropped past that). If the user declines tracking, call `discardHeldExposures()`; exposures
+are dropped past that, with a warning logged). This happens whenever the builder is given no
+callback, including an app that tracks only through plugins — plugins already receive every exposure,
+so such an app should still call `discardHeldExposures()` or pass a callback. If the user declines tracking, call `discardHeldExposures()`; exposures
 from later evaluations are held again until a sink is installed, so call it again if the user
 keeps declining.
 

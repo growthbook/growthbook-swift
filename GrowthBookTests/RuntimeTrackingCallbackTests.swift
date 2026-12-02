@@ -188,6 +188,46 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         XCTAssertEqual(sink.recorded, Array(keys.dropFirst()), "the oldest exposure is the one dropped")
     }
 
+    /// An exposure evaluated on another thread while the held batch is being delivered joins the
+    /// buffer behind it, so the sink gets everything in order and is never called concurrently.
+    func testAnExposureDuringTheFlushIsDeliveredAfterTheHeldOnes() {
+        let sdk = makeSDK()
+        let heldKeys = (0..<2).map { "flush-held-\($0)-\(UUID().uuidString)" }
+        heldKeys.forEach { runExperiment(sdk, key: $0) }
+        let duringKey = "flush-during-\(UUID().uuidString)"
+
+        let sink = Sink()
+        var triggered = false
+        sdk.setTrackingCallback { experiment, result in
+            sink.record(experiment, result)
+            guard !triggered else { return }
+            triggered = true
+            // Another thread evaluates a new experiment while the first held exposure is delivered.
+            let done = DispatchSemaphore(value: 0)
+            Thread { self.runExperiment(sdk, key: duringKey); done.signal() }.start()
+            XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        }
+
+        XCTAssertEqual(sink.recorded, heldKeys + [duringKey])
+    }
+
+    /// The holding closure escapes through `getGBContext()`; calling it from several threads while
+    /// the SDK evaluates must not race on the buffer. (Run under TSan to see the race it guards.)
+    func testTheHoldingClosureIsSafeFromAnyThread() {
+        let sdk = makeSDK()
+        let hold = sdk.getGBContext().trackingClosure
+        DispatchQueue.concurrentPerform(iterations: 200) { i in
+            if i % 2 == 0 {
+                hold(Experiment(key: "escaped-\(i)", variations: [0, 1]), self.runExperiment(sdk, key: "escaped-run-\(i)"))
+            } else {
+                runExperiment(sdk, key: "concurrent-\(i)-\(UUID().uuidString)")
+            }
+        }
+        let sink = Sink()
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertGreaterThan(sink.count, 0)
+    }
+
     /// Nothing is held when the app did supply a sink: those exposures were delivered as they
     /// happened, and replaying them into a replacement sink would report them twice.
     func testExposuresDeliveredToABuilderSinkAreNotReplayed() {

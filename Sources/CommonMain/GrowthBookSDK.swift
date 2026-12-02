@@ -1253,12 +1253,17 @@ protocol GrowthBookProtocol: AnyObject {
     /// user declines tracking, call `discardHeldExposures()`.
     /// - Parameter trackingCallback: the sink experiment exposures are reported to.
     @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
-        let held = withLock { contextManager.setTrackingClosure(trackingCallback) }
-        // Delivered after the lock is released: the app's sink may hop to another thread that
-        // is itself waiting on the SDK — a `DispatchQueue.main.sync` while the main thread
-        // evaluates — and holding the lock across a batch of calls would deadlock it.
-        for (experiment, result) in held {
-            trackingCallback(experiment, result)
+        // Held exposures are delivered after the lock is released: the app's sink may hop to
+        // another thread that is itself waiting on the SDK — a `DispatchQueue.main.sync` while the
+        // main thread evaluates — and holding the lock across a batch would deadlock it. The sink
+        // is installed only once the buffer is drained, so exposures evaluated meanwhile are held
+        // behind the batch and delivered in order, never concurrently with it.
+        var held = withLock { contextManager.setTrackingClosure(trackingCallback) }
+        while !held.isEmpty {
+            for (experiment, result) in held {
+                trackingCallback(experiment, result)
+            }
+            held = withLock { contextManager.setTrackingClosure(trackingCallback) }
         }
     }
 
