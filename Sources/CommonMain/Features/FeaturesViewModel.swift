@@ -40,11 +40,12 @@ class FeaturesViewModel {
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
     private var latestRemoteEvalRequest = 0
-    /// How refreshes balance the on-disk cache against the network. Set by `GrowthBookSDK`
-    /// from the resolved `GlobalConfig`; defaults to `.cacheFirst`.
-    var cachePolicy: CachePolicy = .cacheFirst
+    /// How refreshes balance the on-disk cache against the network. Fixed at init, like
+    /// `ttlSeconds`, so it is already in effect for the cache read `init` does.
+    let cachePolicy: CachePolicy
     
-    init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil) {
+    init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil, cachePolicy: CachePolicy = .cacheFirst) {
+        self.cachePolicy = cachePolicy
         self.delegate = delegate
         self.dataSource = dataSource
         self.manager = cachingManager
@@ -93,6 +94,12 @@ class FeaturesViewModel {
     }
     
     func connectBackgroundSync(sseUrl: String) {
+        // .cacheOnly never touches the network, and a streamed payload would replace the cache.
+        // Checked here rather than at the call site, so no caller can open a stream past it.
+        guard cachePolicy != .cacheOnly else {
+            logger.info("backgroundSync is ignored under the .cacheOnly cache policy: no streaming connection is opened.")
+            return
+        }
         guard let url = URL(string: sseUrl) else { return }
         
         // Disconnect existing connection if any
@@ -210,10 +217,13 @@ class FeaturesViewModel {
     /// - Parameter force: fetch even while the cached features are fresh. Remote-eval results
     ///   depend on the request's attributes and forced values, so a change to those must refetch.
     func fetchFeatures(apiUrl: String?, remoteEval: Bool = false, payload: RemoteEvalParams? = nil, force: Bool = false) {
-        // .cacheOnly — never touch the network, even for a forced fetch. The cache is the only
-        // source, so it is read even then, and whether it held anything is what gets reported.
+        // .cacheOnly — never touch the network. An ordinary refresh re-reads the cache, the only
+        // source, and reports whether it held anything. A forced fetch reads nothing: it comes
+        // from a remote-eval input change, the in-memory state already holds everything the cache
+        // could give, and re-applying the cache would replace a `setEncryptedFeatures` override
+        // and report a refresh that changed nothing.
         if cachePolicy == .cacheOnly {
-            let cacheError = fetchCachedFeatures(logging: true)
+            let cacheError = force ? nil : fetchCachedFeatures(logging: true)
             delegate?.featuresUpdateIsComplete(error: cacheError, isRemote: false)
             return
         }

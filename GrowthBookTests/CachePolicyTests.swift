@@ -28,9 +28,9 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
             delegate: self,
             dataSource: FeaturesDataSource(dispatcher: mock),
             cachingManager: cache,
-            ttlSeconds: ttl
+            ttlSeconds: ttl,
+            cachePolicy: policy
         )
-        vm.cachePolicy = policy
         vm.maxRetryAttempts = 0
         return vm
     }
@@ -81,13 +81,14 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
     }
 
     /// The cache is the only source under `.cacheOnly`, so even a forced fetch reads it.
-    func testCacheOnlyForcedFetchStillReadsTheCache() throws {
+    func testCacheOnlyForcedFetchDoesNotReapplyTheCache() throws {
         let vm = makeVM(policy: .cacheOnly, mock: MockNetworkClient(successResponse: nil, error: nil))
         try seedCache(cachedFeatures)  // after init, which reads the cache itself
 
         vm.fetchFeatures(apiUrl: url, force: true)
 
-        XCTAssertEqual(appliedFeatures.last?.keys.sorted(), ["cached"])
+        XCTAssertTrue(appliedFeatures.isEmpty, "a forced fetch re-applies nothing, under any policy")
+        XCTAssertEqual(completions.count, 1)
         XCTAssertNil(completions.last ?? nil)
     }
 
@@ -116,8 +117,9 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
 
     /// Under `.networkFirst` every remote-eval refresh sends a request, so replies overlap more
     /// often; they go through the same request ordering, and an older reply arriving last is dropped.
-    func testNetworkFirstRemoteEvalIgnoresAnOlderReplyArrivingLast() {
+    func testNetworkFirstRemoteEvalIgnoresAnOlderReplyArrivingLast() throws {
         let mock = HeldPostClient(successResponse: nil, error: nil as Error?)
+        try seedCache(cachedFeatures)   // fresh, so .cacheFirst would send nothing
         let vm = makeVM(policy: .networkFirst, mock: mock)
 
         vm.fetchFeatures(apiUrl: url, remoteEval: true)

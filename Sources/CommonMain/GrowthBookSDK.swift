@@ -659,13 +659,12 @@ protocol GrowthBookProtocol: AnyObject {
             banditsAwaitRemote = preloadedContextualBanditsUnreadable
         }
 
-        self.featureVM = FeaturesViewModel(delegate: self, dataSource: FeaturesDataSource(dispatcher: networkDispatcher), cachingManager: cachingManager, ttlSeconds: ttlSeconds, preloadedFeatures: features)
+        self.featureVM = FeaturesViewModel(delegate: self, dataSource: FeaturesDataSource(dispatcher: networkDispatcher), cachingManager: cachingManager, ttlSeconds: ttlSeconds, preloadedFeatures: features, cachePolicy: contextManager.getGlobalConfig().cachePolicy)
 
         let evalData = contextManager.getEvaluationData()
         let globalConfig = contextManager.getGlobalConfig()
         // Set on the preload path too: later refreshes and streamed payloads need it
         featureVM.encryptionKey = globalConfig.encryptionKey ?? ""
-        featureVM.cachePolicy = globalConfig.cachePolicy
 
         if let features = features {
             contextManager.updateEvalData { data in
@@ -687,13 +686,8 @@ protocol GrowthBookProtocol: AnyObject {
         }
 
         // if the SSE URL is available and background sync variable is set to true, then we have to connect to SSE Server
-        // .cacheOnly never touches the network, and a streamed payload would replace the cache.
         if let sseURL = contextManager.getSSEUrl(), globalConfig.backgroundSync {
-            if globalConfig.cachePolicy == .cacheOnly {
-                logger.info("backgroundSync is ignored under the .cacheOnly cache policy: no streaming connection is opened.")
-            } else {
-                featureVM.connectBackgroundSync(sseUrl: sseURL)
-            }
+            featureVM.connectBackgroundSync(sseUrl: sseURL)
         }
 
         // Logger setup. if we have logHandler we have to re-initialise logger

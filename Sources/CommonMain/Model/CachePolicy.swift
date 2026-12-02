@@ -5,7 +5,7 @@ import Foundation
 /// The cache is read and applied first unless the fetch is forced, so features are available
 /// immediately; the policy only decides whether — and when — a network fetch follows. A fetch is
 /// forced in remote-eval mode when the attributes or forced values change: the cache then holds
-/// the evaluation for the old inputs, so it isn't re-applied.
+/// the evaluation for the old inputs, so it isn't re-applied — under any policy.
 @objc public enum CachePolicy: Int {
     /// Serve the cache and only hit the network when the cache is expired (per `ttlSeconds`) or
     /// the fetch is forced. This is the default and matches the SDK's historical behaviour.

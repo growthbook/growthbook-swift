@@ -373,12 +373,13 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <API_HOST>,
 
 "Expired" is decided by `ttlSeconds`, the builder parameter that says how long a fetched payload stays fresh (60 seconds by default). It applies to `refreshCache()` as well, so calling it while the cache is fresh does not fetch under `.cacheFirst`.
 
-Two things worth knowing before choosing:
+Worth knowing before choosing:
 
 - **`.cacheOnly` applies to `refreshCache()` too**, not just to initialization. An explicit refresh becomes a no-op, so features come solely from whatever a previous run persisted. If you want to control fetching yourself rather than disable it, see [Offline Mode](#offline-mode) instead.
 - **`.cacheOnly` also disables `backgroundSync`** — no streaming connection is opened, since a streamed payload would come from the network. With an empty cache (first launch, or after `clearCache()`) the refresh handler receives an error rather than success.
 - **`.cacheOnly` with `remoteEval` keeps the evaluation it has.** Remote evaluation happens on the server, so attribute and forced-value changes are not re-evaluated: the SDK keeps serving the cached result for the inputs at the time — after a login, the previous user's. The SDK logs a warning for this combination.
 - **`.networkFirst` makes `ttlSeconds` irrelevant** for refreshes. Every `refreshCache()` and every initialization goes to the network, so a short-lived app that re-initialises often will fetch every time.
+- **`.networkFirst` revalidates; it does not wait for the network.** The cache is still applied first, so evaluations before the reply arrives use cached features. With `stableSession`, that cached payload is what locks the session, and the network reply is only saved for the next one.
 
 ## Offline Mode
 
