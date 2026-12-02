@@ -402,6 +402,15 @@ protocol GrowthBookProtocol: AnyObject {
             // All decode attempts failed → hasPreloadedPayload stays false → fallback fetch fires
         }
 
+        // Remote evaluation needs the network whenever its inputs change; under .cacheOnly the
+        // SDK keeps serving the evaluation cached for the inputs at the time. Allowed, since an
+        // app may want exactly that offline, but rarely what is meant.
+        if globalConfig.remoteEval && globalConfig.cachePolicy == .cacheOnly {
+            logger.warning("remoteEval is enabled with the .cacheOnly cache policy: attribute and forced-value changes " +
+                           "will not be re-evaluated, and the SDK keeps serving the cached evaluation " +
+                           "for the inputs at the time (for example, the previous user after a login).")
+        }
+
         // In stableSession mode, an empty parsed payload is an invalid config — the session
         // would be locked with no features. Log a warning and fall back to the normal
         // cache/network fetch path so the session gets properly established.
@@ -678,8 +687,13 @@ protocol GrowthBookProtocol: AnyObject {
         }
 
         // if the SSE URL is available and background sync variable is set to true, then we have to connect to SSE Server
+        // .cacheOnly never touches the network, and a streamed payload would replace the cache.
         if let sseURL = contextManager.getSSEUrl(), globalConfig.backgroundSync {
-            featureVM.connectBackgroundSync(sseUrl: sseURL)
+            if globalConfig.cachePolicy == .cacheOnly {
+                logger.info("backgroundSync is ignored under the .cacheOnly cache policy: no streaming connection is opened.")
+            } else {
+                featureVM.connectBackgroundSync(sseUrl: sseURL)
+            }
         }
 
         // Logger setup. if we have logHandler we have to re-initialise logger

@@ -65,6 +65,7 @@ public struct GrowthBookModel {
     ///   - backgroundSync: If `true`, the SDK will sync features in the background with the `streamingHost` via SSE.
     ///   - stableSession: If `true`, features fetched remotely are cached but not applied to the running SDK.
     ///   - remoteEval: If `true`, the SDK will use remote features evaluation.
+    ///   - cachePolicy: How refreshes balance the on-disk cache against the network. Defaults to `.cacheFirst`.
     ///   - apiRequestHeaders: Additional API request headers.
     ///   - streamingHostRequestHeaders: Additional streaming host request headers.
     ///   - forcedFeatureValues: Forced feature **values**.
@@ -85,6 +86,7 @@ public struct GrowthBookModel {
         backgroundSync: Bool = false,
         stableSession: Bool = false,
         remoteEval: Bool = false,
+        cachePolicy: CachePolicy = .cacheFirst,
         apiRequestHeaders: [String: String]? = nil,
         streamingHostRequestHeaders: [String: String]? = nil,
         forcedFeatureValues: JSON? = nil
@@ -105,6 +107,7 @@ public struct GrowthBookModel {
         self.backgroundSync = backgroundSync
         self.stableSession = stableSession
         self.remoteEval = remoteEval
+        self.cachePolicy = cachePolicy
         self.apiRequestHeaders = apiRequestHeaders
         self.streamingHostRequestHeaders = streamingHostRequestHeaders
         self.forcedFeatureValues = forcedFeatureValues
