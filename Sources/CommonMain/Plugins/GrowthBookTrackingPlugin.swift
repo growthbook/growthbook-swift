@@ -53,6 +53,9 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         /// case-sensitive — `ID` or `Id` don't match `id` — and only top-level attributes count,
         /// so an identifier nested under an object (`user.id`) gives no identity either. The
         /// plugin logs a warning once if none of these is present on a feature evaluation.
+        /// An object or array named here is keyed whole, so every field inside it is part of the
+        /// identity: with `user = { id, lastSeen }`, each `lastSeen` update re-reports every
+        /// feature. Name a scalar where possible; an object must hold only fields that don't move.
         /// Empty means no identity in the key at all, which is what the single-user reference SDK
         /// does by default.
         public let dedupeKeyAttributes: [String]
@@ -225,19 +228,26 @@ public final class GrowthBookTrackingPlugin: NSObject, GrowthBookPlugin {
         }
     }
 
-    /// Logged at most once per plugin, from `queue`. A misconfigured identity — `userId` where the
-    /// default expects `id` — otherwise stays silent while every user collapses into one.
-    private var warnedNoIdentity = false
+    /// How many times the missing-identity warning was logged: at most once. Written on `queue`;
+    /// read it after a `queue.sync` such as `flush()`. A count rather than a flag so a test can
+    /// tell "once" from "on every evaluation".
+    private(set) var noIdentityWarnings = 0
 
+    /// Logs once per plugin, from `queue`, when a feature evaluation carries none of
+    /// `dedupeKeyAttributes`. A misconfigured identity — `userId` where the default expects `id` —
+    /// otherwise stays silent while every user collapses into one.
     ///
-    /// Read from the event itself, so the warning and the key can't disagree about what counts as
-    /// identity. Skipped while deduplication is off (nothing is collapsed then) and while the
-    /// attributes are still empty: an app that loads its user asynchronously evaluates once before
-    /// `setAttributes`, and warning then would spend the one warning on a correct configuration.
+    /// Skipped while deduplication is off (nothing is collapsed then), while the attributes are
+    /// still empty, and while a configured key is present but holds no identity. The last two are
+    /// a correct configuration before the user is known: an app that loads its user asynchronously
+    /// evaluates once before `setAttributes`, and a logged-out app sets a placeholder like
+    /// `id: ""`. Warning then would spend the one warning on them and miss a real misconfiguration
+    /// later, such as an id set under another name (`userId`), which is what this is for.
     private func warnOnceIfNoIdentity(_ event: FeatureEvaluatedEvent) {
-        guard !warnedNoIdentity, config.dedupeCacheSize > 0, !config.dedupeKeyAttributes.isEmpty,
-              event.identity == nil, !event.attributes.dictionaryValue.isEmpty else { return }
-        warnedNoIdentity = true
+        guard noIdentityWarnings == 0, config.dedupeCacheSize > 0, !config.dedupeKeyAttributes.isEmpty,
+              !event.attributes.dictionaryValue.isEmpty,
+              !config.dedupeKeyAttributes.contains(where: { event.attributes[$0].exists() }) else { return }
+        noIdentityWarnings += 1
         logger.warning("GrowthBookTrackingPlugin: none of dedupeKeyAttributes \(config.dedupeKeyAttributes) is set on the " +
                        "evaluated attributes, so feature usage from different users is deduplicated together. " +
                        "Add the attribute that identifies your users (matching is exact and case-sensitive).")

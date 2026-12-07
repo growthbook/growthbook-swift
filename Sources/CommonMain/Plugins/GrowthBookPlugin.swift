@@ -284,7 +284,8 @@ public struct FeatureEvaluatedEvent: Encodable {
     /// A scalar counts as identity on the same terms as for bucketing (`Utils.hashableValue`): a
     /// number is keyed as its string form, so `id: 123` and `id: "123"` are one user, and an empty
     /// string, zero or a bool is no identity — a logged-out placeholder like `id: ""` must not make
-    /// every logged-out user one. An object or array configured as the identity is keyed as it is.
+    /// every logged-out user one. An object or array configured as the identity is keyed as it is,
+    /// whole — see `GrowthBookTrackingPlugin.Config.dedupeKeyAttributes`.
     init(featureKey: String, result: FeatureResult, attributes: JSON, dedupeKeyAttributes: [String]) {
         var identifying: [String: JSON] = [:]
         for key in dedupeKeyAttributes {

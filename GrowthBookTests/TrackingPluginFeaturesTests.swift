@@ -204,6 +204,42 @@ final class TrackingPluginFeaturesTests: XCTestCase {
         XCTAssertEqual(recorder.events.count, 1)
     }
 
+    // MARK: - Missing-identity warning
+
+    /// Fires once for a key none of whose attributes are set, however many evaluations follow.
+    func testTheMissingIdentityWarningFiresOnceForAMisconfiguredKey() {
+        let plugin = makePlugin(dedupeKeyAttributes: ["userId"], into: Recorder())
+        plugin.initialize(clientKey: "sdk-test")
+
+        for user in ["a", "b", "c"] {
+            plugin.onFeatureEvaluated(featureKey: "flag", result: featureResult(), attributes: JSON(["id": user]))
+        }
+        plugin.flush()
+
+        XCTAssertEqual(plugin.noIdentityWarnings, 1)
+        plugin.close()
+    }
+
+    /// Never while the attributes are still empty — an app loading its user evaluates once before
+    /// `setAttributes` — nor while a configured key holds a logged-out placeholder, nor when
+    /// nothing is being collapsed, nor when the identity is present.
+    func testTheMissingIdentityWarningStaysQuietWhenNothingIsMisconfigured() {
+        let cases: [(String, GrowthBookTrackingPlugin, JSON)] = [
+            ("empty attributes", makePlugin(into: Recorder()), JSON([String: JSON]())),
+            ("identity present", makePlugin(into: Recorder()), JSON(["id": "a"])),
+            ("logged-out placeholder", makePlugin(into: Recorder()), JSON(["id": "", "appVersion": "1.0"])),
+            ("dedupe off", makePlugin(dedupeCacheSize: 0, dedupeKeyAttributes: ["userId"], into: Recorder()), JSON(["id": "a"])),
+            ("no identity asked for", makePlugin(dedupeKeyAttributes: [], into: Recorder()), JSON(["id": "a"])),
+        ]
+        for (label, plugin, attributes) in cases {
+            plugin.initialize(clientKey: "sdk-test")
+            plugin.onFeatureEvaluated(featureKey: "flag", result: featureResult(), attributes: attributes)
+            plugin.flush()
+            XCTAssertEqual(plugin.noIdentityWarnings, 0, label)
+            plugin.close()
+        }
+    }
+
     /// Identity follows bucketing's rules: a logged-out placeholder (`id: ""`), zero or a bool is
     /// no identity, so it can't make every logged-out user one "user".
     func testPlaceholderIdsAreNoIdentity() {
