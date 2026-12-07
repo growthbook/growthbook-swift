@@ -12,7 +12,16 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
     public var lastEventId: String?
     public var retryTime = SSEHandler.DefaultRetryTime
     public var headers: [String: String]
-    public var connectionStatus: SSEConnectionStatus
+    /// Read and written from the caller's thread (`connect`, `disconnect`), the session's delegate
+    /// queue and the main queue (the scheduled reconnect), so every access goes through
+    /// `stateLock`, together with `disconnectGeneration`. The transitions that must not overwrite a
+    /// concurrent `disconnect()` — a response arriving, a completion choosing to reconnect — check
+    /// and write in one step under it.
+    public var connectionStatus: SSEConnectionStatus {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return status }
+        set { stateLock.lock(); status = newValue; stateLock.unlock() }
+    }
+    private var status: SSEConnectionStatus
 
     private var onConnect: (() -> Void)?
     private var onDisconnect: ((Int?, Bool?, NSError?) -> Void)?
@@ -23,19 +32,16 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
     var eventHandler: EventHandler?
     var operationQueue: OperationQueue
     private var mainQueue = DispatchQueue.main
+    /// Guarded by `stateLock`: `disconnect()` cancels it from the caller's thread while a scheduled
+    /// reconnect replaces it on the main queue.
     private var urlSession: URLSession?
 
     private(set) var retryCount = 0
-    /// Bumped by `disconnect()`. A completion captures it on entry, and a scheduled reconnect only
-    /// runs if it is unchanged — so a `disconnect()` that lands while a completion is being
-    /// handled can't be overwritten by that completion's status write and dial the host again.
+    /// Bumped by `disconnect()`. A completion captures it, and a scheduled reconnect only runs if it
+    /// is unchanged — so a `disconnect()` that lands after a completion was handled still stops the
+    /// reconnect that completion scheduled. Guarded by `stateLock`.
     private var disconnectGeneration = 0
-    private let generationLock = NSLock()
-
-    private var currentDisconnectGeneration: Int {
-        generationLock.lock(); defer { generationLock.unlock() }
-        return disconnectGeneration
-    }
+    private let stateLock = NSLock()
     /// The ceiling the backoff climbs to and then stays at. Matches the reference SDK's
     /// `MAX_BACKOFF_MS`. Reconnecting is not abandoned at the ceiling, so this is the steady-state
     /// poll interval for as long as the server is unreachable — which is why it is minutes rather
@@ -85,7 +91,7 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
         self.url = url
         self.headers = headers
 
-        connectionStatus = SSEConnectionStatus.disconnected
+        status = SSEConnectionStatus.disconnected
         operationQueue = OperationQueue()
         operationQueue.maxConcurrentOperationCount = 1
 
@@ -97,14 +103,18 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
         connectionStatus = .connecting
 
         let configuration = sessionConfiguration(lastEventId: lastEventId)
-        urlSession = URLSession(configuration: configuration, delegate: self, delegateQueue: operationQueue)
-        urlSession?.dataTask(with: url).resume()
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: operationQueue)
+        stateLock.lock(); urlSession = session; stateLock.unlock()
+        session.dataTask(with: url).resume()
     }
 
     public func disconnect() {
-        generationLock.lock(); disconnectGeneration += 1; generationLock.unlock()
-        connectionStatus = .disconnected
-        urlSession?.invalidateAndCancel()
+        stateLock.lock()
+        disconnectGeneration += 1
+        status = .disconnected
+        let session = urlSession
+        stateLock.unlock()
+        session?.invalidateAndCancel()
         // Reset on operationQueue to avoid a data race with delegate methods
         // that also mutate retryCount on that queue.
         operationQueue.addOperation { [weak self] in self?.retryCount = 0 }
@@ -159,9 +169,16 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
         //
         // `connectionStatus` follows the same line, so a rejected response's body — an error page
         // from the proxy — never reaches the event parser, which only reads a connected stream.
+        //
+        // Only a stream that is still connecting becomes connected: a response that lands after
+        // `disconnect()` must not report a torn-down stream as open.
         let statusCode = (response as? HTTPURLResponse)?.statusCode
         guard statusCode == 200 else { return }
-        connectionStatus = .connected
+        stateLock.lock()
+        let opened = status == .connecting
+        if opened { status = .connected }
+        stateLock.unlock()
+        guard opened else { return }
         mainQueue.async { [weak self] in self?.onConnect?() }
     }
 
@@ -178,36 +195,67 @@ class SSEHandler: NSObject, URLSessionDataDelegate {
     /// Internal rather than private so tests can drive it: the delegate callback above carries a
     /// `URLSessionTask`, which tests cannot construct.
     func handleStreamCompletion(statusCode: Int?, error: NSError?) {
-        let generation = currentDisconnectGeneration
         // A cancelled task means the stream was torn down deliberately — `disconnect()`, or the
         // session being invalidated — so it must not come back on its own.
         let wasCancelled = error?.domain == NSURLErrorDomain && error?.code == NSURLErrorCancelled
-        if connectionStatus == .disconnected || wasCancelled {
+        let reconnect = shouldReconnect(statusCode: statusCode)
+
+        // Read and written in one step, so a concurrent `disconnect()` lands either before — and
+        // this completion sees `.disconnected` — or after, overwriting this write and bumping the
+        // generation the reconnect below checks. Before, a `disconnect()` between the read and the
+        // write was overwritten, and the handler reported `.connecting` for good.
+        //
+        // No attempt limit. A budget that runs out ends streaming for the life of the instance, so
+        // a few minutes offline left features frozen until the app was relaunched. Retrying stops
+        // only where it is asked to: `disconnect()` or a cancelled task.
+        // The stream that was open is not any more. Left at `.connected`, the status would claim a
+        // live stream through the whole backoff, or for good once reconnecting stops.
+        //
+        // A cancelled task is not reconnected, so it ends at `.disconnected` too; left as it was,
+        // a stream cancelled from outside would report `.connected` for good.
+        stateLock.lock()
+        let tornDown = status == .disconnected || wasCancelled
+        status = tornDown || !reconnect ? .disconnected : .connecting
+        let generation = disconnectGeneration
+        stateLock.unlock()
+
+        if tornDown {
             mainQueue.async { [weak self] in self?.onDisconnect?(statusCode, false, error) }
             return
         }
-
-        let reconnect = shouldReconnect(statusCode: statusCode)
-
-        // No attempt limit. A budget that runs out ends streaming for the life of the instance, so
-        // a few minutes offline left features frozen until the app was relaunched. Retrying stops
-        // only where it is asked to: `disconnect()` or a cancelled task, both handled above.
-        // The stream that was open is not any more. Left at `.connected`, the status would claim a
-        // live stream through the whole backoff, or for good once reconnecting stops.
-        connectionStatus = reconnect ? .connecting : .disconnected
 
         if reconnect {
             let delay = jitteredDelay(for: retryCount)
             retryCount += 1
             mainQueue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
-                guard let self, self.connectionStatus != .disconnected,
-                      self.currentDisconnectGeneration == generation else { return }
-                self.connect(lastEventId: self.lastEventId)
+                self?.reconnect(generation: generation)
             }
             mainQueue.async { [weak self] in self?.onDisconnect?(statusCode, true, error) }
         } else {
             mainQueue.async { [weak self] in self?.onDisconnect?(statusCode, false, error) }
         }
+    }
+
+    /// Runs a reconnect scheduled under `generation`, unless `disconnect()` has been called since.
+    ///
+    /// The check and `connect()` are two steps, so a `disconnect()` from another thread can land
+    /// between them — before the new session exists, so it cancels only the old one. Checking the
+    /// generation again afterwards catches that: the session just opened is cancelled, and the
+    /// status set back to `.disconnected`, rather than streaming on after a teardown.
+    private func reconnect(generation: Int) {
+        stateLock.lock()
+        let stillWanted = status != .disconnected && disconnectGeneration == generation
+        stateLock.unlock()
+        guard stillWanted else { return }
+
+        connect(lastEventId: lastEventId)
+
+        stateLock.lock()
+        let undone = disconnectGeneration != generation
+        let session = undone ? urlSession : nil
+        if undone { status = .disconnected }
+        stateLock.unlock()
+        session?.invalidateAndCancel()
     }
 
     open func urlSession(_ session: URLSession,

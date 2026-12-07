@@ -809,7 +809,7 @@ protocol GrowthBookProtocol: AnyObject {
     /// leaves the stream alone.
     ///
     /// - Returns: whether a loop started now. False, with a log line, when no interval is
-    ///   configured or a loop is already running — and when the stream is open, in which case the
+    ///   configured, there is no `apiHost` and `clientKey` to poll, or a loop is already running — and when the stream is open, in which case the
     ///   request is kept and polling starts by itself if the stream drops.
     @discardableResult
     @objc public func startPolling() -> Bool {
@@ -819,10 +819,24 @@ protocol GrowthBookProtocol: AnyObject {
                 return false
             }
             let globalConfig = contextManager.getGlobalConfig()
-            if globalConfig.stableSession && !globalConfig.remoteEval {
-                // Each round still downloads and caches the payload for the next session, but none
-                // of it is applied to this one — likely not what was meant.
-                logger.warning("startPolling under stableSession: rounds are cached for the next session but not applied to this one")
+            // Refused up front rather than left to fail: every round would end in
+            // `.invalidAPIURL`, backing off and reporting it to `refreshHandler` for the whole
+            // session. The host and key are fixed at init, so nothing can make this work later.
+            guard globalConfig.apiHost != nil, globalConfig.clientKey != nil else {
+                logger.warning("startPolling ignored — no apiHost and clientKey to poll")
+                return false
+            }
+            if globalConfig.stableSession {
+                if globalConfig.remoteEval {
+                    // `fetchRemoteEval` returns at once for an established session, so every round
+                    // is a no-op. Not refused: a session whose first fetch failed is not
+                    // established yet, and a round can still establish it.
+                    logger.warning("startPolling under stableSession with remoteEval: rounds are skipped once the session is established")
+                } else {
+                    // Each round still downloads and caches the payload for the next session, but
+                    // none of it is applied to this one — likely not what was meant.
+                    logger.warning("startPolling under stableSession: rounds are cached for the next session but not applied to this one")
+                }
             }
             let started = featureVM.startPolling(interval: interval) { [weak self] completion in
                 guard let self else { return completion(nil) }

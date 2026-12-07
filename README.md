@@ -456,10 +456,13 @@ Notes:
   same endpoint and the stream is the cheaper of the two, so a stream that opens (HTTP 200) pauses
   the loop, and one that drops resumes it — whether the stream has given up or is only waiting to
   reconnect, since a stream blocked by a proxy retries indefinitely and never delivers.
+  A resumed loop keeps the deadline it had, so a stream that keeps opening and dropping can't
+  hold rounds back; a drop the stream recovers from within a few seconds costs no request.
   `stopPolling()` ends polling whether it is running or paused; it does not touch the stream.
   One case this doesn't cover: a proxy that answers 200 and then holds the response keeps polling
   paused for as long as it holds the connection, as in the JS SDK.
-- `startPolling()` returns `false` when no interval was configured or a loop is already running,
+- `startPolling()` returns `false` when no interval was configured, when there is no `apiHost`
+  and `clientKey` to poll (an SDK built from a preloaded payload), or a loop is already running,
   and also while the stream is open. In that last case the request is kept: polling starts by
   itself if the stream drops, and `isPolling` reports whether the loop is running right now.
 - Each round ignores `ttlSeconds`. `refreshCache()` skips the network while the cache is fresh, so

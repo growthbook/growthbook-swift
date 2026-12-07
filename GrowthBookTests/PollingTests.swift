@@ -115,7 +115,11 @@ class PollingTests: XCTestCase {
     /// Drives the handler's delegate callback directly rather than opening a connection: the
     /// response is what decides whether a stream counts as open, and a unit test has no business
     /// reaching the configured host to find out.
+    ///
+    /// The handler is set to `.connecting` first, as `connect()` leaves it: only a connecting
+    /// stream becomes connected, so a response landing after `disconnect()` can't reopen it.
     private func deliverResponse(statusCode: Int, to handler: SSEHandler) {
+        handler.connectionStatus = .connecting
         let url = URL(string: "https://host.com/sub/\(clientKey)")!
         let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
         handler.urlSession(URLSession.shared,
@@ -617,6 +621,138 @@ class PollingTests: XCTestCase {
         vm.stopPolling()
         vm.sseHandler = nil
         new.disconnect()
+    }
+
+    /// A proxy that answers the stream with 200 and closes it at once: every reconnect pauses the
+    /// loop, every drop resumes it. Each resume used to restart the countdown at a full interval,
+    /// so a stream that came back before the first tick held every round back for the session.
+    func testAStreamThatKeepsOpeningAndDroppingStillLetsARoundOut() {
+        let vm = makeViewModel()
+        vm.streamDropGrace = 0.05
+        let lock = NSLock()
+        var rounds = 0
+        XCTAssertTrue(vm.startPolling(interval: 0.6) { completion in
+            lock.lock(); rounds += 1; lock.unlock()
+            completion(nil)
+        })
+
+        // Open and drop every ~0.15s for well over the interval: never long enough for a full
+        // interval to pass in one closed spell.
+        let end = Date().addingTimeInterval(2.0)
+        while Date() < end {
+            let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+            deliverResponse(statusCode: 200, to: handler)
+            waitUntil(vm.isStreamOpen)
+            drop(handler, statusCode: nil)
+            waitUntil(!vm.isStreamOpen)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+
+        lock.lock(); XCTAssertGreaterThan(rounds, 0, "a flapping stream held every round back"); lock.unlock()
+        vm.stopPolling()
+    }
+
+    /// A cancellation that reaches the current stream did not come from us — `replaceStream` and
+    /// `deinit` never let ours through — and the handler won't reconnect after one. Treating it as
+    /// deliberate left the client with neither stream nor polling.
+    func testACancellationOfTheCurrentStreamResumesPolling() {
+        let vm = makeViewModel()
+        let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        vm.sseHandler = handler
+        XCTAssertTrue(vm.startPolling(interval: 60) { $0(nil) })
+        deliverResponse(statusCode: 200, to: handler)
+        waitUntil(!vm.isPolling)
+
+        handler.handleStreamCompletion(statusCode: nil, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        waitUntil(vm.isPolling)
+
+        XCTAssertTrue(vm.isPolling, "a stream cancelled from outside does not come back, so polling must")
+        vm.stopPolling()
+        vm.sseHandler = nil
+        handler.disconnect()
+    }
+
+    /// The docs say to call `startPolling()` on every foreground. While the stream holds the
+    /// request, a repeat call must not restart the countdown, or a flapping stream plus frequent
+    /// foregrounds would hold rounds back again.
+    func testARepeatStartWhileHeldKeepsTheDeadline() {
+        let vm = makeViewModel()
+        let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        deliverResponse(statusCode: 200, to: handler)
+        waitUntil(vm.isStreamOpen)
+
+        XCTAssertFalse(vm.startPolling(interval: 60) { $0(nil) })
+        let first = vm.pollDeadline
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertFalse(vm.startPolling(interval: 60) { $0(nil) })
+
+        XCTAssertNotNil(first)
+        XCTAssertEqual(vm.pollDeadline, first, "a repeat start pushed the held round back")
+        vm.stopPolling()
+        handler.disconnect()
+    }
+
+    /// The deadline a resumed loop gets: the one it had while that is ahead, a short grace once it
+    /// has passed — and drops coming faster than the grace don't push the round back either.
+    func testAResumedLoopKeepsItsDeadline() {
+        let now = DispatchTime.now()
+        let interval: TimeInterval = 300, grace: TimeInterval = 5
+
+        let ahead = now + 120
+        XCTAssertEqual(FeaturesViewModel.resumeDeadline(kept: ahead, now: now, interval: interval, grace: grace), ahead,
+                       "a deadline still ahead is kept, not restarted")
+
+        let passed = now - 1
+        XCTAssertEqual(FeaturesViewModel.resumeDeadline(kept: passed, now: now, interval: interval, grace: grace), now + grace,
+                       "an overdue round waits the grace, so a stream that reconnects at once costs nothing")
+
+        let graced = now + grace
+        let nextDrop = now + 1
+        XCTAssertEqual(FeaturesViewModel.resumeDeadline(kept: graced, now: nextDrop, interval: interval, grace: grace), graced,
+                       "a second drop inside the grace must not push the round back")
+
+        XCTAssertEqual(FeaturesViewModel.resumeDeadline(kept: nil, now: now, interval: interval, grace: grace), now + interval)
+    }
+
+    /// A stream that opens while a round is out pauses the loop, and that round's completion no
+    /// longer rearms it. The deadline left behind must be a full interval from the round, or the
+    /// next drop lets a second round follow within the grace.
+    func testARoundCutShortByAStreamDoesNotLetTheNextOneFollowAtOnce() {
+        let vm = makeViewModel()
+        vm.streamDropGrace = 0.05
+        let lock = NSLock()
+        var rounds = 0
+        var pending: ((SDKError?) -> Void)?
+        XCTAssertTrue(vm.startPolling(interval: 1.0) { completion in
+            lock.lock(); rounds += 1; pending = completion; lock.unlock()
+        })
+        waitUntil({ lock.lock(); defer { lock.unlock() }; return rounds == 1 }())
+
+        let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        deliverResponse(statusCode: 200, to: handler)
+        waitUntil(vm.isStreamOpen)
+        lock.lock(); let finish = pending; lock.unlock()
+        finish?(nil)
+        drop(handler, statusCode: nil)
+        waitUntil(vm.isPolling)
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        lock.lock(); XCTAssertEqual(rounds, 1, "the next round followed the cut-short one within the grace"); lock.unlock()
+        vm.stopPolling()
+    }
+
+    /// Without a host and key every round fails with `.invalidAPIURL` for the whole session, so
+    /// `startPolling()` refuses up front. An SDK built from a preloaded payload is the usual case.
+    func testPollingDoesNotStartWithoutAHostToPoll() {
+        let sdk = GrowthBookBuilder(features: Data(MockResponse().successResponse.utf8),
+                                    attributes: [:],
+                                    trackingCallback: { _, _ in },
+                                    backgroundSync: false)
+            .setPollingInterval(seconds: 60)
+            .initializer()
+
+        XCTAssertFalse(sdk.startPolling(), "every round would fail with .invalidAPIURL")
+        XCTAssertFalse(sdk.isPolling)
     }
 
     func testBackoffGrowsIsCappedAndCarriesJitter() {
