@@ -7,6 +7,11 @@ class FeaturesViewModelExtendedTests: XCTestCase {
 
     private class Capture: FeaturesFlowDelegate {
 
+        /// A real recursive lock, like the SDK's, so the view model's guarded state can be read
+        /// from the test thread.
+        private let lock = NSRecursiveLock()
+        func performLocked(_ body: () -> Void) { lock.lock(); defer { lock.unlock() }; body() }
+
         var successCount = 0
         var failCount = 0
         var savedGroupsCount = 0
@@ -194,7 +199,31 @@ class FeaturesViewModelExtendedTests: XCTestCase {
         XCTAssertEqual(client.postCount, 1)
         XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1,
                        "A permanent failure must complete the refresh on the first attempt")
+        // A behaviour change: every remote-eval failure, including a permanent one like this,
+        // reports `.failedToFetchData(underlying)` rather than a bare `.failedToLoadData`.
         XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.first?.error?.code, .failedToFetchData)
+        XCTAssertEqual((capture.featuresUpdateIsCompleteArguments.first?.error?.underlying as NSError?)?.code, 401)
+    }
+
+    /// An abandoned round's failure is not reported once a newer round has had its reply: the
+    /// app would get an error after a successful refresh, and show an offline banner over fresh
+    /// results.
+    func testAnAbandonedRoundsFailureIsNotReportedAfterANewerRoundSucceeded() {
+        let capture = Capture()
+        let client = ScriptedPostClient(failures: [httpError(503)])
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+        vm.initialRetryDelay = 0.2
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // fails, retry scheduled
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // newer round succeeds
+
+        // Wait for the old round's timer to have decided, not for a fixed time.
+        let abandoned = expectation(for: NSPredicate { _, _ in vm.abandonedRemoteEvalRoundCount == 1 }, evaluatedWith: nil)
+        wait(for: [abandoned], timeout: 10)
+
+        XCTAssertEqual(client.postCount, 2)
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.map { $0.error == nil }, [true],
+                       "only the newer round's success, no failure after it")
     }
 
     /// A newer round means the inputs changed, so a scheduled retry of the older round must not
@@ -208,9 +237,8 @@ class FeaturesViewModelExtendedTests: XCTestCase {
         vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // fails, retry scheduled
         vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // newer round, held
 
-        let settled = expectation(description: "the old round's retry would have fired")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) { settled.fulfill() }
-        wait(for: [settled], timeout: 2)
+        let abandoned = expectation(for: NSPredicate { _, _ in vm.abandonedRemoteEvalRoundCount == 1 }, evaluatedWith: nil)
+        wait(for: [abandoned], timeout: 10)
 
         XCTAssertEqual(client.postCount, 2, "the superseded round must not send its retry")
         XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1,

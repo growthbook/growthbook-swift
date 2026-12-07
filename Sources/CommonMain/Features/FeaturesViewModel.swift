@@ -19,6 +19,9 @@ protocol FeaturesFlowDelegate: AnyObject {
     func performLocked(_ body: () -> Void)
     /// The remote-eval request body for the inputs as they are now, or nil to resend the one the
     /// round started with. A retry asks for it, so it never resends inputs that changed meanwhile.
+    /// The default returns nil, so a conformance that doesn't implement it gets exactly the stale
+    /// resend this exists to prevent: a retry after a user switch would apply and cache the
+    /// previous user's evaluation. `GrowthBookSDK` implements it.
     func currentRemoteEvalPayload() -> RemoteEvalParams?
 }
 
@@ -44,6 +47,19 @@ class FeaturesViewModel {
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
     private var latestRemoteEvalRequest = 0
+    /// The newest remote-eval request that got a reply and reported its own outcome. An abandoned
+    /// round's failure is only reported while no newer round has done so. Guarded like
+    /// `latestRemoteEvalRequest`.
+    private var latestAnsweredRemoteEval = 0
+    /// Rounds whose retry found them superseded. Guarded like `latestRemoteEvalRequest`.
+    private var abandonedRemoteEvalRounds = 0
+    /// Read by tests to know the abandoned branch has run, rather than waiting a fixed time for
+    /// the timer.
+    var abandonedRemoteEvalRoundCount: Int {
+        var count = 0
+        performLocked { count = abandonedRemoteEvalRounds }
+        return count
+    }
     
     init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil) {
         self.delegate = delegate
@@ -238,6 +254,29 @@ class FeaturesViewModel {
         }
     }
 
+    /// Claims the reply to `request` if it is still the newest round, recording it as answered in
+    /// the same step, so an abandoned round deciding whether to report can't miss it.
+    private func claimRemoteEvalReply(_ request: Int) -> Bool {
+        var claimed = false
+        performLocked {
+            claimed = request == latestRemoteEvalRequest
+            if claimed { latestAnsweredRemoteEval = request }
+        }
+        return claimed
+    }
+
+    /// Reports an abandoned round's failure unless a newer round has had its reply: that reported
+    /// the outcome that stands, and this one would arrive after it — an error after a successful
+    /// refresh. Decided and reported under one hold of the lock (it is the SDK's recursive lock, and
+    /// the delegate's callbacks take it too), so a newer reply can't be claimed in between.
+    private func reportAbandonedRemoteEval(_ request: Int, _ error: Error) {
+        performLocked {
+            abandonedRemoteEvalRounds += 1
+            guard latestAnsweredRemoteEval < request else { return }
+            reportRemoteEvalFailure(error)
+        }
+    }
+
     /// Whether `request` is still the newest remote-eval request. Only the check runs under the
     /// lock, so evaluations on other threads don't wait for a reply to be decoded and cached.
     private func isCurrentRemoteEval(_ request: Int) -> Bool {
@@ -258,11 +297,12 @@ class FeaturesViewModel {
             // Replies can arrive out of order; only the newest request's inputs are current. A
             // superseded reply is dropped silently: reporting it would tell refreshHandler about a
             // refresh that applied nothing.
-            guard self.isCurrentRemoteEval(request) else { return }
             switch result {
             case .success(let data):
+                guard self.claimRemoteEvalReply(request) else { return }
                 self.prepareFeaturesData(data: data)
             case .failure(let error):
+                guard self.isCurrentRemoteEval(request) else { return }
                 if attempt < self.maxRetryAttempts, Self.isRetryable(error) {
                     logger.info("GrowthBook: remote evaluation failed, retrying in \(Int(delay))s (attempt \(attempt + 1)/\(self.maxRetryAttempts))")
                     DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
@@ -270,8 +310,9 @@ class FeaturesViewModel {
                         guard self.isCurrentRemoteEval(request) else {
                             // Abandoned after a failure. The newer round may be abandoned in turn
                             // (offline, refreshing faster than the backoff), so report this one
-                            // rather than leave every round silent.
-                            self.reportRemoteEvalFailure(error)
+                            // rather than leave every round silent — unless a newer round has
+                            // already had its reply, which reported the outcome that stands.
+                            self.reportAbandonedRemoteEval(request, error)
                             return
                         }
                         let currentPayload = self.delegate?.currentRemoteEvalPayload() ?? payload
@@ -279,6 +320,7 @@ class FeaturesViewModel {
                                                attempt: attempt + 1, delay: min(delay * 2, Self.maxRetryDelay))
                     }
                 } else {
+                    guard self.claimRemoteEvalReply(request) else { return }
                     let cause = Self.isRetryable(error) ? "after \(self.maxRetryAttempts) retries" : "without retrying, the failure is permanent"
                     logger.error("Failed to evaluate features remotely \(cause): \(error.localizedDescription)")
                     // Unlike the GET path, the cache is not re-read: it holds the last successful
