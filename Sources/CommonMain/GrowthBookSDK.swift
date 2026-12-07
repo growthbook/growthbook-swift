@@ -534,9 +534,6 @@ protocol GrowthBookProtocol: AnyObject {
     /// True once the session's initial features have been applied.
     /// Set once and never reset — used as the stableSession latch.
     private var sessionEstablished: Bool = false
-    /// Whether the last remote evaluation failed, so the results in use are for older inputs.
-    /// Re-setting the same attributes then retries instead of being skipped as unchanged.
-    private var remoteEvalFailed = false
     /// True once the session's contextual bandit definitions have been applied.
     ///
     /// Bandits need a latch of their own rather than reusing `sessionEstablished`: on a network
@@ -878,7 +875,6 @@ protocol GrowthBookProtocol: AnyObject {
 
     @objc public func featuresFetchedSuccessfully(features: [String: Feature], isRemote: Bool) {
         withLock {
-            if isRemote { remoteEvalFailed = false }
             let stableSession = contextManager.getGlobalConfig().stableSession
 
             // In stableSession mode, block every update once the session is established.
@@ -928,11 +924,7 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
-    func featuresFetchFailed(error: SDKError, isRemote: Bool) {
-        withLock {
-            if isRemote && contextManager.getGlobalConfig().remoteEval { remoteEvalFailed = true }
-        }
-    }
+    func featuresFetchFailed(error: SDKError, isRemote: Bool) {}
 
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) {
         withLock {
@@ -1250,6 +1242,10 @@ protocol GrowthBookProtocol: AnyObject {
     /// TypeScript and Kotlin SDKs; the Java SDK removes it). To remove a key, rebuild the map with
     /// `setAttributes(attributes:)`.
     ///
+    /// The current attributes are expected to be a key/value map. If `setAttributes` was given
+    /// anything else (an array, a scalar), there is nothing to merge into: it is replaced by
+    /// `attributes`, with a warning.
+    ///
     /// In remote-eval mode a change triggers a fresh remote evaluation, except under stableSession
     /// once the session is established (see `refreshForRemoteEval`).
     /// - Parameter attributes: the attributes to merge in. Typed as a dictionary rather than `Any`
@@ -1257,6 +1253,10 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func updateAttributes(attributes: [String: Any]) {
         withLock {
             let previous = contextManager.getEvaluationData().attributes
+            if previous.type != .dictionary && previous.type != .null {
+                logger.warning("updateAttributes: the current attributes are not a key/value map (\(previous.type)), " +
+                               "so they are replaced rather than merged.")
+            }
             let merged = previous.dictionaryValue.merging(JSON(attributes).dictionaryValue) { _, new in new }
             contextManager.updateEvalData { data in
                 data.attributes = JSON(merged)
@@ -1266,14 +1266,19 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     /// Side effects of an attribute change, shared by the attribute setters. Sticky buckets are
-    /// refreshed as before. Remote eval is refetched when the attributes actually differ, or when
-    /// the last remote evaluation failed: the JS SDK keys its remote-eval cache on the attributes,
-    /// so setting the same values again is served from the cache there — and, after a failure,
-    /// finds no cache entry and fetches. Apps commonly re-set attributes on every screen.
+    /// refreshed as before. Remote eval is refetched only when the attributes actually differ: the
+    /// JS SDK keys its remote-eval cache on the attributes, so setting the same values again is
+    /// served from the cache there, and apps commonly re-set attributes on every screen.
+    ///
+    /// Re-setting the same values after a failed remote evaluation is skipped too. Retrying from
+    /// here sent a POST on every re-set while offline, each superseding the one in flight. Until
+    /// the attributes change, a failed evaluation is recovered only by `refreshCache()` once the
+    /// TTL has expired, or by calling `refreshForRemoteEval()` — failure recovery is meant to be
+    /// designed together with remote-eval retry and backoff, not added here.
     private func attributesDidChange(from previous: JSON) {
         refreshStickyBucketService()
         guard contextManager.getGlobalConfig().remoteEval else { return }
-        if remoteEvalFailed || !Self.sameJSON(contextManager.getEvaluationData().attributes, previous) {
+        if !Self.sameJSON(contextManager.getEvaluationData().attributes, previous) {
             refreshForRemoteEval()
         }
     }
@@ -1281,6 +1286,10 @@ protocol GrowthBookProtocol: AnyObject {
     /// Deep equality that, unlike JSON's `==` on objects, tells a bool from a number: comparing
     /// dictionaries goes through `NSDictionary`, where `true == 1`, so `beta: 1` → `beta: true`
     /// read as unchanged and the remote evaluation kept the old inputs' results.
+    ///
+    /// Attributes must be JSON-representable. A value that isn't (a `Date`, any other object) is
+    /// `.unknown`, which keeps no value to compare — so it always reads as changed — and it can't
+    /// be sent in a remote-eval request either.
     static func sameJSON(_ a: JSON, _ b: JSON) -> Bool {
         guard a.type == b.type else { return false }
         switch a.type {

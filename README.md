@@ -177,7 +177,7 @@ func setEncryptedFeatures(encryptedString: String, encryptionKey: String, subtle
   | `["tags": ["a"]]` | `["tags": ["b"]]` | `["tags": ["b"]]` | `["tags": ["a", "b"]]` |
   | `["user": ["id": 1, "name": "Alice"]]` | `["user": ["name": "Bob"]]` | `["user": ["name": "Bob"]]` | `["user": ["id": 1, "name": "Bob"]]` |
 
-  In remote-eval mode all three trigger a fresh remote evaluation, since attributes are part of the evaluation request — when the attributes actually change, or when the last remote evaluation failed, so re-setting the same values is free in the normal case and retries after a failure (except under `stableSession` once the session is established).
+  In remote-eval mode all three trigger a fresh remote evaluation when the attributes actually change, since attributes are part of the evaluation request (except under `stableSession` once the session is established). Re-setting the same values sends nothing, after a failed evaluation too; attribute values must be JSON values (a `Date` or other object always counts as changed and can't be sent).
 
 ```swift
 sdkInstance.setAttributes(attributes: ["id": "1"])
@@ -462,7 +462,7 @@ This mode brings the security benefits of a backend SDK to the front end by eval
 
 You must enable Remote Evaluation in your SDK Connection settings. Cloud customers are also required to self-host a GrowthBook Proxy Server or custom remote evaluation backend.
 
-To use Remote Evaluation, add the `remoteEval: true` property to your SDK instance. A new evaluation API call will be made any time a user attribute or other dependency changes. You may optionally limit these API calls to specific attribute changes by setting the `cacheKeyAttributes` property (an array of attribute names that, when changed, trigger a new evaluation call).
+To use Remote Evaluation, add the `remoteEval: true` property to your SDK instance. A new evaluation API call will be made any time a user attribute or other dependency changes.
 
 ```swift
 var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>, clientKey: <GrowthBook/ClientKey>, attributes: <[String: Any]>, trackingCallback: { experiment, experimentResult in 

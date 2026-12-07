@@ -768,9 +768,10 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         XCTAssertEqual(client.callCount, before + 1)
     }
 
-    /// After a failed remote evaluation, re-setting the same attributes retries: the results in use
-    /// are for the previous inputs. (The JS SDK finds no cache entry after a failure and fetches.)
-    func testReSettingTheSameAttributesAfterAFailureRetries() {
+    /// After a failed remote evaluation, re-setting the same attributes sends nothing. Retrying it
+    /// here used to send a POST on every screen while offline, each one superseding the one still
+    /// in flight; failures are the remote-eval retry's to recover, with backoff.
+    func testReSettingTheSameAttributesAfterAFailureDoesNotSendAgain() {
         let clientKey = "sdk-remote-eval-retry-same"
         CachingManager(apiKey: clientKey).clearCache()
         defer { CachingManager(apiKey: clientKey).clearCache() }
@@ -779,15 +780,14 @@ class GrowthBookSDKBuilderTests: XCTestCase {
 
         client.successResponse = nil
         client.error = SDKError.failedToLoadData
-        sdk.setAttributes(attributes: ["id": "u2"])           // fails
+        let before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u2"])           // a change: sent, and fails
         let afterFailure = client.callCount
-        client.error = nil
-        client.successResponse = MockResponse().successResponse
+        XCTAssertEqual(afterFailure, before + 1, "the change itself must have been sent")
 
-        sdk.setAttributes(attributes: ["id": "u2"])           // same values: retried
-        XCTAssertEqual(client.callCount, afterFailure + 1)
-        sdk.setAttributes(attributes: ["id": "u2"])           // succeeded: skipped again
-        XCTAssertEqual(client.callCount, afterFailure + 1)
+        for _ in 0..<3 { sdk.setAttributes(attributes: ["id": "u2"]) }
+
+        XCTAssertEqual(client.callCount, afterFailure)
     }
 
     /// Setting the same attributes again is served from the fresh cache, as in the JS SDK, which
