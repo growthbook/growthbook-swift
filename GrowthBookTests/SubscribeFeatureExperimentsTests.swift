@@ -203,6 +203,68 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         XCTAssertEqual(calls, 1, "the second queued notification went to a cleared subscriber")
     }
 
+    /// The "still current" check runs before each subscriber, not once for the list. Subscriber 1
+    /// moving the assignment from its callback delivers the new one to everyone straight away, and
+    /// subscriber 2 must not then be handed the old one — change-only reporting would never
+    /// correct it.
+    func testASubscriberThatChangesTheAssignmentLeavesTheNextOneOnTheNewOne() throws {
+        let key = "reentrant-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: key)
+        try setFeatures(sdk, "{\(experimentFeature("f", key, weights: "1,0"))}")
+        var changed = false
+        var second: [Int] = []
+        sdk.subscribe { _, result in
+            guard !changed, result.variationId == 0 else { return }
+            changed = true
+            try? self.setFeatures(sdk, "{\(self.experimentFeature("f", key, weights: "0,1"))}")
+            self.evaluate(sdk, "f")
+        }
+        sdk.subscribe { _, result in second.append(result.variationId) }
+
+        evaluate(sdk, "f")
+
+        XCTAssertTrue(changed)
+        XCTAssertEqual(second, [1], "the second subscriber ended on the assignment the user no longer has")
+        sdk.clearSubscriptions()   // the first subscriber holds the SDK
+    }
+
+    /// A subscriber that calls `clearSubscriptions()` from its callback is the last one called, for
+    /// a feature rule's report and for a direct run alike.
+    func testClearingSubscriptionsFromACallbackStopsTheRestOfTheList() {
+        let sdk = makeSDK(experimentKey: "clear-mid-\(UUID().uuidString)")
+        var later = 0
+        sdk.subscribe { _, _ in sdk.clearSubscriptions() }
+        sdk.subscribe { _, _ in later += 1 }
+        evaluate(sdk)
+        XCTAssertEqual(later, 0, "feature rule")
+
+        // A fresh SDK, so the new subscribers aren't caught up on the assignment above.
+        let direct = makeSDK(experimentKey: "clear-mid-unused-\(UUID().uuidString)")
+        direct.subscribe { _, _ in direct.clearSubscriptions() }
+        direct.subscribe { _, _ in later += 1 }
+        _ = direct.run(experiment: Experiment(key: "clear-mid-run-\(UUID().uuidString)", variations: [0, 1]))
+        XCTAssertEqual(later, 0, "direct run")
+    }
+
+    /// A delivery that is no longer the recorded assignment by the time it runs is dropped. Between
+    /// two threads that happens when deliveries arrive out of order, which a test can't force; here
+    /// both are queued under one hold of the lock, so the older one runs after the record moved on.
+    func testADeliverySupersededBeforeItRunsIsDropped() throws {
+        let key = "superseded-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: key)
+        try setFeatures(sdk, "{\(experimentFeature("f", key, weights: "1,0"))}")
+        var seen: [Int] = []
+        sdk.subscribe { _, result in seen.append(result.variationId) }
+
+        sdk.performLocked {
+            self.evaluate(sdk, "f")   // queues variation 0
+            try? self.setFeatures(sdk, "{\(self.experimentFeature("f", key, weights: "0,1"))}")
+            self.evaluate(sdk, "f")   // queues variation 1 and records it
+        }
+
+        XCTAssertEqual(seen, [1])
+    }
+
     // MARK: - Subscribers run outside the SDK lock
 
     /// Subscribers are called after the SDK lock is released. One that waits on a thread which is

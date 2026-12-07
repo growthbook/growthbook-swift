@@ -905,12 +905,39 @@ protocol GrowthBookProtocol: AnyObject {
                 // in either order. One that is no longer the current assignment by now has been
                 // superseded, and the newer one is delivered too — handing this one over afterwards
                 // would leave the subscriber on an assignment the user no longer has.
-                guard let self, self.withLock({
-                    self.subscriptionEpoch == epoch
-                        && self.lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, result) } == true
-                }) else { return }
-                subscribers.forEach { $0(experiment, result) }
+                self?.deliver(experiment, result, to: subscribers, epoch: epoch, onlyWhileCurrent: true)
             }
+        }
+    }
+
+    /// Calls `subscribers` in turn, checking before each call that the notification still applies:
+    /// no `clearSubscriptions()` since it was queued and, with `onlyWhileCurrent`, the result is
+    /// still the recorded assignment.
+    ///
+    /// Checked per subscriber rather than once for the list: a callback can re-enter the SDK, and
+    /// the nested `withLock` delivers what that changed straight away. Subscriber 1 reading a
+    /// feature that moves the assignment from v1 to v2 hands v2 to everyone, and calling subscriber
+    /// 2 with v1 after that would leave it on v1 — change-only reporting never corrects it. The
+    /// same goes for subscriber 1 calling `clearSubscriptions()`: nobody after it is called.
+    ///
+    /// That closes the re-entrant case, which is deterministic. Between two threads a window is
+    /// left: another thread can record and deliver a newer assignment after the check and before
+    /// the call. Closing it means calling subscribers under a lock, which brings back the
+    /// `DispatchQueue.main.sync` deadlock that moved them out of the SDK lock.
+    ///
+    /// Direct runs pass `onlyWhileCurrent: false`: they are not recorded, and each call is reported
+    /// as an event of its own rather than as the user's current assignment, so only a clear stops
+    /// them.
+    private func deliver(_ experiment: Experiment, _ result: ExperimentResult,
+                         to subscribers: [ExperimentRunCallback], epoch: Int, onlyWhileCurrent: Bool) {
+        for subscriber in subscribers {
+            let applies = withLock {
+                subscriptionEpoch == epoch
+                    && (!onlyWhileCurrent
+                        || lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, result) } == true)
+            }
+            guard applies else { return }
+            subscriber(experiment, result)
         }
     }
 
@@ -936,8 +963,17 @@ protocol GrowthBookProtocol: AnyObject {
     /// The catch-up runs before `subscribe` returns, on the calling thread, after the SDK lock is
     /// released — so an object that subscribes from its own initialiser is called back before that
     /// initialiser finishes. It covers assignments made by feature rules for the current user, for
-    /// features still in the payload; experiments run directly with `run(experiment:)` are not
-    /// recorded and so not replayed.
+    /// features still in the payload.
+    ///
+    /// Feature rules report only changes; `run(experiment:)` notifies on every call, as it did
+    /// before feature rules reported at all, and is neither recorded nor replayed. That is a
+    /// deliberate departure from the JS SDK, where `run()` goes through the same record and change
+    /// filter: it keeps existing subscribers that count direct runs working.
+    ///
+    /// A change is judged against the last assignment recorded, not the last one delivered. So an
+    /// assignment that flips and flips back before the queued deliveries run (v1 → v2 → v1, from
+    /// two threads or from a subscriber's own callback) drops v2 and reports v1 again. A subscriber
+    /// that counts or logs should tolerate the repeat.
     @objc public func subscribe(_ result: @escaping ExperimentRunCallback) {
         withLock {
             self.subscriptions.append(result)
@@ -945,15 +981,15 @@ protocol GrowthBookProtocol: AnyObject {
             // Only the new subscriber is caught up; the others have already heard these.
             // Sorted so the order is the same on every run rather than the dictionary's.
             let replay = self.assignmentsInForce()
+            let epoch = self.subscriptionEpoch
             notifySubscribers { [weak self] in
+                guard let self else { return }
                 for (experiment, assignment) in replay {
                     // A subscriber that reads a feature from its callback can change an assignment
                     // further down this list, and it hears the new one as it happens. Handing it
-                    // the snapshot's older one afterwards would report a stale assignment.
-                    guard let self, self.withLock({
-                        self.lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, assignment) } == true
-                    }) else { continue }
-                    result(experiment, assignment)
+                    // the snapshot's older one afterwards would report a stale assignment. One that
+                    // calls `clearSubscriptions()` hears nothing more.
+                    self.deliver(experiment, assignment, to: [result], epoch: epoch, onlyWhileCurrent: true)
                 }
             }
         }
@@ -1331,8 +1367,7 @@ protocol GrowthBookProtocol: AnyObject {
             let subscribers = self.subscriptions
             let epoch = self.subscriptionEpoch
             notifySubscribers { [weak self] in
-                guard let self, self.withLock({ self.subscriptionEpoch == epoch }) else { return }
-                subscribers.forEach { $0(experiment, result) }
+                self?.deliver(experiment, result, to: subscribers, epoch: epoch, onlyWhileCurrent: false)
             }
             return result
         }

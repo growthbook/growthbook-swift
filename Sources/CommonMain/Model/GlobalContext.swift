@@ -39,8 +39,10 @@ import Foundation
     /// Notifies `subscribe` listeners about an experiment a feature rule ran.
     ///
     /// Evaluators are stateless and know nothing about the SDK, so this travels with the context
-    /// the same way `trackingClosure` and `pluginRegistry` do.
-    public let experimentRunCallback: (Experiment, ExperimentResult) -> Void
+    /// the same way `trackingClosure` and `pluginRegistry` do. Internal: it is the SDK's own
+    /// plumbing, not an option, and an app that set it would bypass the change filter and the
+    /// replay record.
+    let experimentRunCallback: (Experiment, ExperimentResult) -> Void
 
     public var url: String?
 
