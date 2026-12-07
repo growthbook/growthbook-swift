@@ -77,8 +77,7 @@ class FeaturesViewModel {
     /// When the next round is due. Kept while an open stream has the loop paused, so a stream that
     /// keeps opening and dropping can't push the round back forever (see `streamDidClose`).
     /// Cleared only by `stopPolling()`.
-    /// Readable internally so a test can check a held request keeps it.
-    private(set) var pollDeadline: DispatchTime?
+    private var pollDeadline: DispatchTime?
     /// Whether the stream is open right now: set by its `onConnect` (a 200), cleared by any
     /// `onDisconnect`. `sseHandler` existing says nothing about this — it is built once and kept.
     private var streamOpen = false
@@ -130,6 +129,13 @@ class FeaturesViewModel {
     var isPolling: Bool {
         pollLock.lock(); defer { pollLock.unlock() }
         return pollTimer != nil
+    }
+
+    /// When the next round is due. Internal so a test can check a deadline is kept without
+    /// timing real rounds.
+    var nextPollDeadline: DispatchTime? {
+        pollLock.lock(); defer { pollLock.unlock() }
+        return pollDeadline
     }
 
     /// Whether the stream is open right now.

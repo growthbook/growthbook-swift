@@ -623,29 +623,24 @@ class PollingTests: XCTestCase {
     /// A proxy that answers the stream with 200 and closes it at once: every reconnect pauses the
     /// loop, every drop resumes it. Each resume used to restart the countdown at a full interval,
     /// so a stream that came back before the first tick held every round back for the session.
-    func testAStreamThatKeepsOpeningAndDroppingStillLetsARoundOut() {
+    ///
+    /// Checks the deadline rather than counting rounds in real time: whether a round lands in a
+    /// short closed spell depends on the runner, and that timing made this flaky on CI.
+    func testAStreamThatKeepsOpeningAndDroppingKeepsTheDeadline() {
         let vm = makeViewModel()
-        vm.streamDropGrace = 0.05
-        let lock = NSLock()
-        var rounds = 0
-        XCTAssertTrue(vm.startPolling(interval: 0.6) { completion in
-            lock.lock(); rounds += 1; lock.unlock()
-            completion(nil)
-        })
+        XCTAssertTrue(vm.startPolling(interval: 60) { $0(nil) })
+        let deadline = vm.nextPollDeadline
+        XCTAssertNotNil(deadline)
 
-        // Open and drop every ~0.15s for well over the interval: never long enough for a full
-        // interval to pass in one closed spell.
-        let end = Date().addingTimeInterval(2.0)
-        while Date() < end {
+        for _ in 0..<3 {
             let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
             deliverResponse(statusCode: 200, to: handler)
             waitUntil(vm.isStreamOpen)
             drop(handler, statusCode: nil)
-            waitUntil(!vm.isStreamOpen)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            waitUntil(vm.isPolling)
+            XCTAssertTrue(vm.isPolling, "the drop resumes the loop")
+            XCTAssertEqual(vm.nextPollDeadline, deadline, "a drop restarted the countdown")
         }
-
-        lock.lock(); XCTAssertGreaterThan(rounds, 0, "a flapping stream held every round back"); lock.unlock()
         vm.stopPolling()
     }
 
@@ -679,12 +674,12 @@ class PollingTests: XCTestCase {
         waitUntil(vm.isStreamOpen)
 
         XCTAssertFalse(vm.startPolling(interval: 60) { $0(nil) })
-        let first = vm.pollDeadline
+        let first = vm.nextPollDeadline
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         XCTAssertFalse(vm.startPolling(interval: 60) { $0(nil) })
 
         XCTAssertNotNil(first)
-        XCTAssertEqual(vm.pollDeadline, first, "a repeat start pushed the held round back")
+        XCTAssertEqual(vm.nextPollDeadline, first, "a repeat start pushed the held round back")
         vm.stopPolling()
         handler.disconnect()
     }
@@ -714,29 +709,39 @@ class PollingTests: XCTestCase {
     /// A stream that opens while a round is out pauses the loop, and that round's completion no
     /// longer rearms it. The deadline left behind must be a full interval from the round, or the
     /// next drop lets a second round follow within the grace.
+    ///
+    /// Checks the deadline rather than waiting to see whether a second round comes, which depends
+    /// on how fast the runner gets through the steps in between.
     func testARoundCutShortByAStreamDoesNotLetTheNextOneFollowAtOnce() {
         let vm = makeViewModel()
         vm.streamDropGrace = 0.05
+        let interval: TimeInterval = 0.3
         let lock = NSLock()
-        var rounds = 0
+        var roundStart: DispatchTime?
         var pending: ((SDKError?) -> Void)?
-        // A long interval, so a stalled runner can't let the next round come due on its own inside
-        // the window checked below: everything from the first round to the end of it must fit.
-        XCTAssertTrue(vm.startPolling(interval: 2.0) { completion in
-            lock.lock(); rounds += 1; pending = completion; lock.unlock()
+        XCTAssertTrue(vm.startPolling(interval: interval) { completion in
+            lock.lock()
+            if roundStart == nil { roundStart = .now(); pending = completion }   // later rounds just hang
+            lock.unlock()
         })
-        waitUntil({ lock.lock(); defer { lock.unlock() }; return rounds == 1 }())
+        waitUntil({ lock.lock(); defer { lock.unlock() }; return roundStart != nil }(), timeout: 30)
 
         let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
         deliverResponse(statusCode: 200, to: handler)
         waitUntil(vm.isStreamOpen)
-        lock.lock(); let finish = pending; lock.unlock()
+        lock.lock(); let finish = pending; let started = roundStart; lock.unlock()
         finish?(nil)
         drop(handler, statusCode: nil)
         waitUntil(vm.isPolling)
 
-        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        lock.lock(); XCTAssertEqual(rounds, 1, "the next round followed the cut-short one within the grace"); lock.unlock()
+        let deadline = vm.nextPollDeadline
+        XCTAssertNotNil(started)
+        XCTAssertNotNil(deadline)
+        if let started, let deadline {
+            // The provisional deadline is set just before the round's closure runs; allow for that.
+            XCTAssertGreaterThanOrEqual(deadline, started + interval - 0.05,
+                                        "the next round was allowed to follow the cut-short one within the grace")
+        }
         vm.stopPolling()
     }
 
