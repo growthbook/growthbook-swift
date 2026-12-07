@@ -309,4 +309,75 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
         XCTAssertEqual(runtimeSink.count, 1, "The bridge must expose the sink evaluation actually uses")
     }
+
+    // MARK: - Review round 2026-12-07
+
+    /// A plugin receives every exposure, so an app that tracks only through plugins has its sink.
+    /// It must not hold — the JS SDK doesn't, since its tracking plugins install a sink — or it
+    /// keeps up to 1000 user-identifying exposures for the session that nothing ever drains.
+    func testAPluginOnlyAppHoldsNothing() {
+        final class ViewPlugin: GrowthBookPlugin {
+            private let lock = NSLock()
+            private var views = 0
+            func onExperimentViewed(experiment: Experiment, result: ExperimentResult, attributes: JSON?) {
+                lock.lock(); views += 1; lock.unlock()
+            }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return views }
+        }
+        let plugin = ViewPlugin()
+        let sdk = GrowthBookBuilder(
+            features: MockResponse().successResponse.data(using: .utf8)!,
+            attributes: ["id": "user-1"],
+            refreshHandler: nil,
+            backgroundSync: false
+        ).addPlugin(plugin).initializer()
+
+        runExperiment(sdk, key: "plugin-only-\(UUID().uuidString)")
+        XCTAssertEqual(plugin.count, 1)
+
+        let sink = Sink()
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.count, 0, "a plugin-only app held the exposure")
+    }
+
+    /// Two overlapping calls: the one made while the other is delivering is the newer one and must
+    /// end up installed. Here the first sink makes the second call itself, mid-batch — the same
+    /// interleaving as consent and login completing on different threads. The earlier call used to
+    /// finish last and install its own sink over the newer one.
+    func testANewerCallDuringADeliveryWins() {
+        let sdk = makeSDK()
+        runExperiment(sdk, key: "overlap-held-\(UUID().uuidString)")
+
+        let first = Sink()
+        let second = Sink()
+        var handedOver = false
+        sdk.setTrackingCallback { experiment, result in
+            first.record(experiment, result)
+            if !handedOver {
+                handedOver = true
+                sdk.setTrackingCallback(second.record)   // returns at once: a delivery is running
+            }
+        }
+        XCTAssertEqual(first.count, 1, "the batch in flight finishes on the sink it started on")
+
+        runExperiment(sdk, key: "overlap-after-\(UUID().uuidString)")
+        XCTAssertEqual(second.count, 1, "the newer call must be the one installed")
+        XCTAssertEqual(first.count, 1, "the older sink was installed over the newer one")
+    }
+
+    /// A `Context` taken before the sink is installed keeps the holding closure. Once the sink is
+    /// in place that closure must forward to it: holding there would fill a buffer nothing drains.
+    func testAContextTakenBeforeTheSinkForwardsToIt() {
+        let sdk = makeSDK()
+        let early = sdk.getGBContext()
+        let experiment = Experiment(key: "early-context-\(UUID().uuidString)", variations: [0, 1])
+        let result = runExperiment(sdk, key: experiment.key)
+
+        let sink = Sink()
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.count, 1, "the held exposure")
+
+        early.trackingClosure(experiment, result)
+        XCTAssertEqual(sink.count, 2, "the early context's closure kept holding after the install")
+    }
 }

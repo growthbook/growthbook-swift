@@ -445,16 +445,21 @@ sdkInstance.setTrackingCallback { experiment, result in
 
 While no callback is installed, exposures are held. `setTrackingCallback` delivers them to the new
 sink before it returns, each one once and in the order they happened, without waiting for a
-re-evaluation; later evaluations report to it directly.
+re-evaluation; later evaluations report to it directly. If two calls overlap, the newer one wins:
+it returns at once and the call already delivering hands the rest of the exposures to it.
 
 **Held exposures and privacy.** Nothing held is sent anywhere unless `setTrackingCallback` is
 called. A held exposure carries the user's hash attribute and value — usually the user id — and is
 kept in memory only, for the life of the SDK instance, up to 1000 distinct exposures (the oldest
-are dropped past that, with a warning logged). This happens whenever the builder is given no
-callback, including an app that tracks only through plugins — plugins already receive every exposure,
-so such an app should still call `discardHeldExposures()` or pass a callback. If the user declines tracking, call `discardHeldExposures()`; exposures
-from later evaluations are held again until a sink is installed, so call it again if the user
-keeps declining.
+are dropped past that, with a warning logged). Exposures are held only when the builder is given
+no callback and no plugin: a plugin already receives every exposure, so an app that tracks only
+through plugins holds nothing, as in the JS SDK.
+
+If the user declines tracking, call `discardHeldExposures()`. Exposures from later evaluations are
+held again until a sink is installed, so call it again if the user keeps declining. Discarding is
+final for the rest of the process: the discarded exposures already count as reported, so a sink
+installed later — the user grants consent after all — does not receive them, and re-evaluating the
+same experiments reports nothing new for them.
 
 ```swift
 sdkInstance.discardHeldExposures()   // the user declined tracking
@@ -467,7 +472,8 @@ Limits worth knowing:
 - Once a sink is installed there is no way back to holding. If the user revokes consent
   mid-session, make the sink itself stop sending; `setTrackingCallback` does not accept `nil`.
 - `getGBContext().trackingClosure` returns the closure evaluation uses — while no sink is installed,
-  the one that holds. Calling it yourself adds to the held exposures.
+  the one that holds. Calling it yourself adds to the held exposures; once a sink is installed, it
+  forwards to that sink, so a `Context` taken earlier does not keep holding.
 
 > **Note:** omit the callback rather than passing an empty one. The SDK cannot tell `{ _, _ in }`
 > from a no-op you meant, so it treats it as a sink: exposures reported to it are not held, and

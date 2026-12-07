@@ -310,7 +310,11 @@ protocol GrowthBookProtocol: AnyObject {
             stableSession: growthBookBuilderModel.stableSession,
             remoteEval: growthBookBuilderModel.remoteEval,
             trackingClosure: growthBookBuilderModel.trackingClosure,
-            hasTrackingSink: hasTrackingSink,
+            // A plugin receives every exposure through `onExperimentViewed`, so an app that tracks
+            // only through plugins has its sink and must not hold — the JS SDK doesn't either: its
+            // tracking plugins install `eventLogger` or `trackingCallback`, and either one counts
+            // there. Plugins are registered only on the builder, so this is fixed for the instance.
+            hasTrackingSink: hasTrackingSink || !growthBookBuilderModel.plugins.isEmpty,
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
         )
@@ -1243,9 +1247,11 @@ protocol GrowthBookProtocol: AnyObject {
     /// after login, or after a third-party SDK finishes starting. Without this, the only way to
     /// bridge that gap is a closure over a mutable holder, which every caller has to build.
     ///
-    /// Exposures held while no sink was installed are delivered to this one before it returns.
-    /// They are held only when the builder was given no callback at all: an empty closure counts as
-    /// a sink, so leave the callback out until the real one exists.
+    /// Exposures held while no sink was installed are delivered to this one before it returns —
+    /// unless another call is delivering already, in which case this returns at once and that call
+    /// delivers the rest to this sink and installs it. The newest call wins. Exposures are held
+    /// only when the builder was given no callback and no plugin: an empty closure counts as a
+    /// sink, so leave the callback out until the real one exists.
     ///
     /// Nothing held is ever sent anywhere unless this is called. Held exposures carry the user's
     /// hash attribute and value — usually the user id — and live in memory only, for the life of
@@ -1258,12 +1264,17 @@ protocol GrowthBookProtocol: AnyObject {
         // main thread evaluates — and holding the lock across a batch would deadlock it. The sink
         // is installed only once the buffer is drained, so exposures evaluated meanwhile are held
         // behind the batch and delivered in order, never concurrently with it.
-        var held = withLock { contextManager.setTrackingClosure(trackingCallback) }
-        while !held.isEmpty {
-            for (experiment, result) in held {
-                trackingCallback(experiment, result)
+        //
+        // One call delivers at a time. A call made while another is delivering — consent and login
+        // completing on different threads, or the sink itself calling this — returns at once and
+        // hands its sink to the one delivering, which uses it from the next batch on and installs
+        // it. Without that, the earlier call finished last and installed its own sink over the
+        // newer one, and the two sinks were called concurrently meanwhile.
+        guard withLock({ contextManager.requestTrackingClosure(trackingCallback) }) else { return }
+        while let batch = withLock({ contextManager.nextHeldExposureBatch() }) {
+            for (experiment, result) in batch.held {
+                batch.sink(experiment, result)
             }
-            held = withLock { contextManager.setTrackingClosure(trackingCallback) }
         }
     }
 
@@ -1273,6 +1284,10 @@ protocol GrowthBookProtocol: AnyObject {
     /// user's hash attribute and value, usually the user id — stay in memory for the life of the
     /// SDK instance. Later exposures are still held until a sink is installed, so call it again if
     /// the user keeps declining. Does nothing once a sink is installed, since nothing is held then.
+    ///
+    /// Discarded exposures are gone for the rest of the process: they already count as reported,
+    /// so a sink installed later — the user grants consent after all — does not get them, and
+    /// re-evaluating the same experiments reports nothing new.
     @objc public func discardHeldExposures() {
         withLock { contextManager.discardDeferredExposures() }
     }

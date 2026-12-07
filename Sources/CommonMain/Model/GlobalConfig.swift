@@ -52,7 +52,7 @@ import Foundation
   /// which looks the same as a no-op the caller passed. Without knowing the difference, an
   /// exposure reported before the real sink arrives is handed to that no-op and marked delivered,
   /// and the sink that arrives later never hears about it. False only when the builder was given
-  /// no callback; an empty closure counts as a sink. Internal, so the public shape of
+  /// no callback and no plugin; an empty closure counts as a sink, and so does any plugin. Internal, so the public shape of
   /// `GlobalConfig` is unchanged: set through the internal initialiser, true otherwise.
   let hasTrackingSink: Bool
   /// Sticky bucketing is enabled if stickyBucketService is available
