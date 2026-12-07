@@ -375,11 +375,12 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <API_HOST>,
 
 Worth knowing before choosing:
 
-- **`.cacheOnly` applies to `refreshCache()` too**, not just to initialization. An explicit refresh becomes a no-op, so features come solely from whatever a previous run persisted. If you want to control fetching yourself rather than disable it, see [Offline Mode](#offline-mode) instead.
+- **`.cacheOnly` applies to `refreshCache()` too**, not just to initialization. An explicit refresh only re-reads the cache, so features come solely from whatever a previous run persisted. If you want to control fetching yourself rather than disable it, see [Offline Mode](#offline-mode) instead.
 - **`.cacheOnly` also disables `backgroundSync`** — no streaming connection is opened, since a streamed payload would come from the network. With an empty cache (first launch, or after `clearCache()`) the refresh handler receives an error rather than success.
 - **`.cacheOnly` is not supported with `remoteEval`** and is treated as `.cacheFirst`, with an error logged. A remote evaluation is computed on the server for the attributes sent, so serving only the cache would keep showing the previous user's features after `setAttributes` switches user.
 - **`.networkFirst` makes `ttlSeconds` irrelevant** for refreshes. Every `refreshCache()` and every initialization goes to the network, so a short-lived app that re-initialises often will fetch every time.
 - **`.networkFirst` revalidates; it does not wait for the network.** The cache is still applied first, so evaluations before the reply arrives use cached features. With `stableSession`, that cached payload is what locks the session, and the network reply is only saved for the next one.
+- **Refreshes don't overlap.** Without `remoteEval`, one features request is out at a time, so fetch replies are applied in the order they were requested. A refresh made while one is out is sent as soon as its reply is in, so it still sees anything published after the call; further refreshes in the meantime share it. Under `.cacheFirst` that follow-up is skipped when the reply has already renewed the cache. A refresh while the SDK waits to retry a failed fetch shares that retry, so the backoff is kept, and if the retries run out it shares the failure. A refresh made from the refresh handler after a failure is sent. The refresh handler is called once per outcome, not once per `refreshCache()` call. A custom `NetworkProtocol` must call one of its two callbacks for every request, or later refreshes wait for it. (A payload streamed by `backgroundSync` is applied as it arrives, independently of this ordering.)
 
 ## Offline Mode
 

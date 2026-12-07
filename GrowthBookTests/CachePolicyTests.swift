@@ -10,15 +10,19 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
 
     private var appliedFeatures: [Features] = []
     private var completions: [SDKError?] = []
+    /// Runs after each completion is recorded, like an app's refresh handler.
+    private var onCompletion: (() -> Void)?
 
     override func setUp() {
         super.setUp()
         cache = InMemoryCache()
         appliedFeatures = []
         completions = []
+        onCompletion = nil
     }
 
     override func tearDown() {
+        onCompletion = nil
         cache.clearCache()
         super.tearDown()
     }
@@ -80,14 +84,15 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
         XCTAssertEqual((completions.last ?? nil)?.code, .failedToLoadData)
     }
 
-    /// The cache is the only source under `.cacheOnly`, so even a forced fetch reads it.
+    /// A forced fetch under `.cacheOnly` re-applies nothing: the cache could only replace newer
+    /// in-memory state. Unreachable through the SDK, which never pairs `.cacheOnly` with remote eval.
     func testCacheOnlyForcedFetchDoesNotReapplyTheCache() throws {
         let vm = makeVM(policy: .cacheOnly, mock: MockNetworkClient(successResponse: nil, error: nil))
         try seedCache(cachedFeatures)  // after init, which reads the cache itself
 
         vm.fetchFeatures(apiUrl: url, force: true)
 
-        XCTAssertTrue(appliedFeatures.isEmpty, "a forced fetch re-applies nothing, under any policy")
+        XCTAssertTrue(appliedFeatures.isEmpty)
         XCTAssertEqual(completions.count, 1)
         XCTAssertNil(completions.last ?? nil)
     }
@@ -130,6 +135,194 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
         mock.held[0].success(Data(#"{"features":{"flag":{"defaultValue":"old"}}}"#.utf8))
 
         XCTAssertEqual(appliedFeatures.last?["flag"]?.defaultValue?.string, "new")
+    }
+
+    /// Runs the main run loop until `condition` holds, failing after `timeout`. For work that
+    /// arrives from a timer on another queue, without depending on how long it takes.
+    private func waitUntil(timeout: TimeInterval = 5, _ message: String = "", _ condition: () -> Bool,
+                           file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(condition(), message, file: file, line: line)
+    }
+
+    private func reply(_ value: String) -> Data {
+        Data(#"{"features":{"flag":{"defaultValue":"\#(value)"}}}"#.utf8)
+    }
+
+    private let unavailable = NSError(domain: Constants.httpErrorDomain, code: 503)
+
+    /// One request at a time: refreshes while one is out share a single follow-up, sent once the
+    /// reply is in, so replies can't race and the follow-up still sees anything published meanwhile.
+    func testRefreshesWhileARequestIsOutShareOneFollowUp() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+
+        vm.fetchFeatures(apiUrl: url)
+        vm.fetchFeatures(apiUrl: url)
+        vm.fetchFeatures(apiUrl: url)
+        XCTAssertEqual(mock.heldCount, 1, "no second request while one is out")
+
+        mock.held[0].success(reply("first"))
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertEqual(mock.heldCount, 2, "the follow-up is sent once the reply is in")
+
+        mock.held[1].success(reply("second"))
+        XCTAssertEqual(appliedFeatures.last?["flag"]?.defaultValue?.string, "second")
+        XCTAssertEqual(completions.count, 2)
+        XCTAssertEqual(mock.heldCount, 2, "the refreshes shared one follow-up")
+    }
+
+    /// The request is over before its outcome is reported, so a refresh from the refresh handler is
+    /// sent rather than lost.
+    func testARefreshFromTheRefreshHandlerIsSent() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+        onCompletion = { [weak self, weak vm, url] in
+            self?.onCompletion = nil
+            vm?.fetchFeatures(apiUrl: url)
+        }
+
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].success(reply("first"))
+
+        XCTAssertEqual(mock.heldCount, 2)
+    }
+
+    /// Under `.cacheFirst` a refresh made while a request was out only needs a fresh cache, which
+    /// the reply has just provided.
+    func testCacheFirstSkipsTheFollowUpOnceTheReplyRenewedTheCache() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .cacheFirst, mock: mock)
+
+        vm.fetchFeatures(apiUrl: url)   // empty cache, so expired
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].success(reply("first"))
+
+        XCTAssertEqual(mock.heldCount, 1)
+        XCTAssertEqual(completions.count, 1)
+
+        vm.fetchFeatures(apiUrl: url)
+        XCTAssertEqual(mock.heldCount, 1, "the state is idle again: a fresh cache still serves")
+    }
+
+    /// A refresh while the SDK waits to retry shares the retry, which goes out after it, so the
+    /// backoff a busy server asked for is kept.
+    func testARefreshDuringTheBackoffSharesTheRetry() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+        vm.maxRetryAttempts = 5
+        vm.initialRetryDelay = 0.5
+
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].failure(unavailable)
+        vm.fetchFeatures(apiUrl: url)
+        XCTAssertEqual(mock.heldCount, 1, "the refresh doesn't cut the backoff short")
+
+        waitUntil("the retry goes out once the delay is over") { mock.heldCount == 2 }
+        guard mock.heldCount == 2 else { return }
+        mock.held[1].success(reply("first"))
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertNil(completions.last ?? nil)
+        XCTAssertEqual(mock.heldCount, 2, "the retry answered the refresh: no follow-up")
+    }
+
+    /// A refresh made while a request is out that then fails is answered by the retry, sent later.
+    func testARefreshDuringAFailingRequestIsAnsweredByTheRetry() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+        vm.maxRetryAttempts = 5
+        vm.initialRetryDelay = 0.5
+
+        vm.fetchFeatures(apiUrl: url)
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].failure(unavailable)
+        XCTAssertEqual(mock.heldCount, 1, "the retry keeps its backoff")
+
+        waitUntil("the retry goes out once the delay is over") { mock.heldCount == 2 }
+        guard mock.heldCount == 2 else { return }
+        mock.held[1].success(reply("first"))
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertEqual(mock.heldCount, 2, "no follow-up: the retry went out after the refresh")
+    }
+
+    /// Once the retries run out, a refresh made meanwhile shares the failure rather than starting a
+    /// new chain at once against a server that is failing.
+    func testARefreshDuringTheLastFailingRequestSharesTheFailure() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+
+        vm.fetchFeatures(apiUrl: url)
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].failure(unavailable)
+
+        XCTAssertEqual((completions.last ?? nil)?.code, .failedToFetchData)
+        XCTAssertEqual(mock.heldCount, 1)
+
+        vm.fetchFeatures(apiUrl: url)
+        XCTAssertEqual(mock.heldCount, 2, "the state is idle again: the next refresh is sent")
+    }
+
+    /// A reply whose features applied but whose saved groups couldn't be decrypted still reports the
+    /// error, yet the features are new, so the refresh made meanwhile is sent.
+    func testAFollowUpIsSentWhenOnlyTheSavedGroupsFailed() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+
+        vm.fetchFeatures(apiUrl: url)
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].success(Data(#"{"features":{"flag":{"defaultValue":"new"}},"encryptedSavedGroups":"undecryptable"}"#.utf8))
+
+        XCTAssertEqual((completions.last ?? nil)?.code, .failedEncryptedSavedGroups)
+        XCTAssertEqual(appliedFeatures.last?["flag"]?.defaultValue?.string, "new")
+        XCTAssertEqual(mock.heldCount, 2, "the features applied, so the follow-up goes on")
+    }
+
+    /// Once a failure is reported, a refresh from the refresh handler — an app retrying on error —
+    /// is sent, unlike one made while the failing request was out.
+    func testARefreshFromTheRefreshHandlerAfterAFailureIsSent() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+        onCompletion = { [weak self, weak vm, url] in
+            self?.onCompletion = nil
+            vm?.fetchFeatures(apiUrl: url)
+        }
+
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].failure(unavailable)
+
+        XCTAssertEqual(mock.heldCount, 2)
+    }
+
+    /// A 200 whose payload can't be applied is a failure too: a refresh made meanwhile shares it
+    /// rather than going out at once to fail the same way.
+    func testAReplyThatCantBeAppliedSharesItsFailure() {
+        let mock = HeldGetClient(successResponse: nil, error: nil as Error?)
+        let vm = makeVM(policy: .networkFirst, mock: mock)
+
+        vm.fetchFeatures(apiUrl: url)
+        vm.fetchFeatures(apiUrl: url)
+        mock.held[0].success(Data("<html>captive portal</html>".utf8))
+
+        XCTAssertNotNil(completions.last ?? nil)
+        XCTAssertEqual(mock.heldCount, 1)
+    }
+
+    /// The default client reports an unusable URL instead of never calling back, which would hold
+    /// back every later refresh.
+    func testTheNetworkClientReportsAnInvalidURL() {
+        let reported = expectation(description: "error reported")
+        CoreNetworkClient().consumeGETRequest(url: "", successResult: { _ in
+            XCTFail("an empty URL can't succeed")
+        }, errorResult: { error in
+            XCTAssertFalse(Thread.isMainThread, "reported asynchronously, not from within the call")
+            XCTAssertEqual((error as NSError).code, NSURLErrorBadURL)
+            XCTAssertEqual(error.localizedDescription, "Invalid request URL", "the URL, with its client key, stays out")
+            reported.fulfill()
+        })
+        wait(for: [reported], timeout: 5)
     }
 
     /// `.cacheFirst` must serve the fresh cache without a second network call.
@@ -200,6 +393,41 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
         XCTAssertEqual(mock.callCount, afterInit + 1, "the remote-eval input change must reach the server")
     }
 
+    /// The replacement happens in `GlobalConfig`, so an SDK built without the builder gets it too.
+    func testGlobalConfigReplacesCacheOnlyUnderRemoteEval() {
+        let config = GlobalConfig(apiHost: "https://host.com", clientKey: "cache-policy-tests", encryptionKey: nil,
+                                  isEnabled: true, isQaMode: false, remoteEval: true, cachePolicy: .cacheOnly,
+                                  trackingClosure: { _, _ in })
+        XCTAssertEqual(config.cachePolicy, .cacheFirst)
+        XCTAssertTrue(config.cacheOnlyReplacedForRemoteEval)
+
+        let local = GlobalConfig(apiHost: "https://host.com", clientKey: "cache-policy-tests", encryptionKey: nil,
+                                 isEnabled: true, isQaMode: false, cachePolicy: .cacheOnly,
+                                 trackingClosure: { _, _ in })
+        XCTAssertEqual(local.cachePolicy, .cacheOnly, "without remote eval .cacheOnly is kept")
+        XCTAssertFalse(local.cacheOnlyReplacedForRemoteEval)
+    }
+
+    /// `.networkFirst` + stableSession: the cached payload is applied first and locks the session;
+    /// the network reply is only saved, for the next session.
+    func testNetworkFirstWithStableSessionKeepsTheCachedPayloadAndSavesTheReply() throws {
+        cache.setCacheKey("cache-policy-tests")   // the builder scopes the cache to the client key
+        try seedCache(cachedFeatures)
+        let mock = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil)
+        let model = GrowthBookModel(apiHost: "https://host.com", clientKey: "cache-policy-tests",
+                                    stableSession: true, cachePolicy: .networkFirst)
+        let sdk = GrowthBookBuilder(growthBookBuilderModel: model, networkDispatcher: mock, cachingManager: cache)
+            .initializer()
+
+        XCTAssertEqual(mock.callCount, 1, ".networkFirst fetches although the cache is fresh")
+        XCTAssertEqual(sdk.getFeatures().keys.sorted(), ["cached"], "the cached payload locks the session")
+
+        let data = try XCTUnwrap(cache.getContent(fileName: Constants.featureCache))
+        let saved = try JSONDecoder().decode(CachedFeaturesEnvelope.self, from: data).features
+        XCTAssertNil(saved["cached"], "the network reply replaced the cache, for the next session")
+        XCTAssertFalse(saved.isEmpty)
+    }
+
     /// A streamed payload comes from the network, so `.cacheOnly` opens no streaming connection.
     func testCacheOnlyOpensNoStreamingConnection() {
         let mock = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil)
@@ -216,7 +444,23 @@ final class CachePolicyTests: XCTestCase, FeaturesFlowDelegate {
     func savedGroupsFetchedSuccessfully(savedGroups: JSON, isRemote: Bool) {}
     func contextualBanditsFetchFailed(error: SDKError, isRemote: Bool) {}
     func contextualBanditsFetchedSuccessfully(contextualBandits: JSON, isRemote: Bool) {}
-    func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) { completions.append(error) }
+    func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) {
+        completions.append(error)
+        onCompletion?()
+    }
+}
+
+/// Holds each features GET reply until the test sends it. Locked, since a retry sends from a
+/// background queue.
+private class HeldGetClient: MockNetworkClient {
+    private let lock = NSLock()
+    private var _held: [(success: (Data) -> Void, failure: (any Error) -> Void)] = []
+    var held: [(success: (Data) -> Void, failure: (any Error) -> Void)] { lock.withLock { _held } }
+    var heldCount: Int { held.count }
+
+    override func consumeGETRequest(url: String, successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+        lock.withLock { _held.append((successResult, errorResult)) }
+    }
 }
 
 /// Holds each remote-eval reply until the test sends it, so replies can arrive out of order.

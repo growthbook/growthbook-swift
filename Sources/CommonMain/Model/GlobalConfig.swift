@@ -44,8 +44,12 @@ import Foundation
   public let stableSession: Bool
   /// Enable to use remote evaluation
   public let remoteEval: Bool
-  /// How refreshes balance the on-disk cache against the network.
+  /// How refreshes balance the on-disk cache against the network. Under remote eval `.cacheOnly`
+  /// is replaced by `.cacheFirst` — see `init`.
   public let cachePolicy: CachePolicy
+  /// Whether `.cacheOnly` was asked for together with remote eval and replaced by `.cacheFirst`.
+  /// `GrowthBookSDK` logs it once its logger is configured.
+  let cacheOnlyReplacedForRemoteEval: Bool
   /// A function that takes experiment and result as arguments.
   public let trackingClosure: (Experiment, ExperimentResult) -> Void
   /// Sticky bucketing is enabled if stickyBucketService is available
@@ -75,7 +79,13 @@ import Foundation
     self.backgroundSync = backgroundSync
     self.stableSession = stableSession
     self.remoteEval = remoteEval
-    self.cachePolicy = cachePolicy
+    // Remote evaluation can't honour .cacheOnly. Its result is computed on the server for the
+    // attributes sent, so serving only the cache means that after `setAttributes` switches user,
+    // the SDK keeps serving the previous user's evaluation — features targeted at someone else.
+    // .cacheFirst instead: the cache still serves at once, and an attribute change re-evaluates.
+    // Done here, where every SDK instance gets its config, rather than in the builder only.
+    self.cacheOnlyReplacedForRemoteEval = remoteEval && cachePolicy == .cacheOnly
+    self.cachePolicy = cacheOnlyReplacedForRemoteEval ? .cacheFirst : cachePolicy
     self.trackingClosure = trackingClosure
     self.stickyBucketService = stickyBucketService
     self.plugins = plugins

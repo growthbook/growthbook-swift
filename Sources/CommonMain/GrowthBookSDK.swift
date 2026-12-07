@@ -300,18 +300,6 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     @objc public func initializer() -> GrowthBookSDK {
-        // Remote evaluation can't honour .cacheOnly. Its result is computed on the server for the
-        // attributes sent, so serving only the cache means that after `setAttributes` switches
-        // user, the SDK keeps serving the previous user's evaluation — features targeted at
-        // someone else. .cacheFirst instead: the cache still serves at once, and an attribute
-        // change re-evaluates.
-        var cachePolicy = growthBookBuilderModel.cachePolicy
-        if growthBookBuilderModel.remoteEval && cachePolicy == .cacheOnly {
-            logger.error("The .cacheOnly cache policy is not supported with remoteEval and is treated as .cacheFirst: " +
-                         "a cached remote evaluation belongs to the attributes it was made for.")
-            cachePolicy = .cacheFirst
-        }
-
         let globalConfig = GlobalConfig(
             apiHost: growthBookBuilderModel.apiHost,
             clientKey: growthBookBuilderModel.clientKey,
@@ -321,7 +309,7 @@ protocol GrowthBookProtocol: AnyObject {
             backgroundSync: growthBookBuilderModel.backgroundSync,
             stableSession: growthBookBuilderModel.stableSession,
             remoteEval: growthBookBuilderModel.remoteEval,
-            cachePolicy: cachePolicy,
+            cachePolicy: growthBookBuilderModel.cachePolicy,
             trackingClosure: growthBookBuilderModel.trackingClosure,
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
@@ -695,6 +683,11 @@ protocol GrowthBookProtocol: AnyObject {
 
         // Logger setup. if we have logHandler we have to re-initialise logger
         logger.minLevel = logLevel
+
+        if globalConfig.cacheOnlyReplacedForRemoteEval {
+            logger.error("The .cacheOnly cache policy is not supported with remoteEval and is treated as .cacheFirst: " +
+                         "a cached remote evaluation belongs to the attributes it was made for.")
+        }
 
         if let service = globalConfig.stickyBucketService,
            let docs = evalData.stickyBucketAssignmentDocs {
