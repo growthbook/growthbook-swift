@@ -455,37 +455,34 @@ class PollingTests: XCTestCase {
         XCTAssertEqual(peak, 1, "A round must finish before the next is armed; \(seenRounds) ran")
     }
 
-    /// The backoff is wired into the loop, not merely computed: each failure has to push the next
-    /// round further out.
+    /// The backoff is wired into the loop, not merely computed: failing rounds run by the real
+    /// timer accumulate, and the loop is rearmed with the backoff for that many failures.
     ///
-    /// Compares gaps against each other rather than against the clock. The delay doubles and
-    /// carries 1.0–1.5x jitter, so a later gap is between 1.33x and 3x an earlier one however slow
-    /// the machine is — a wall-clock budget would only measure the runner.
+    /// Checks the delay the loop was rearmed with rather than timing the rounds. Comparing real
+    /// gaps failed on a loaded CI simulator: a stall adds to a gap instead of scaling it, so a
+    /// 0.3s pause in the first 0.1–0.15s gap made it longer than the third.
     func testFailingRoundsPushTheNextOneFurtherOut() {
         let vm = makeViewModel()
+        let interval: TimeInterval = 0.05
         let lock = NSLock()
-        var starts: [Date] = []
+        var rounds = 0
 
-        XCTAssertTrue(vm.startPolling(interval: 0.1) { completion in
-            lock.lock(); starts.append(Date()); lock.unlock()
-            completion(.failedToLoadData)
+        // Three rounds fail; the fourth never completes, so the loop holds still while it is read.
+        XCTAssertTrue(vm.startPolling(interval: interval) { completion in
+            lock.lock(); rounds += 1; let round = rounds; lock.unlock()
+            if round <= 3 { completion(.failedToLoadData) }
         })
 
-        let deadline = Date().addingTimeInterval(30)
-        while Date() < deadline {
-            lock.lock(); let count = starts.count; lock.unlock()
-            if count >= 4 { break }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
+        waitUntil({ lock.lock(); defer { lock.unlock() }; return rounds >= 4 }(), timeout: 30)
+        lock.lock(); let ran = rounds; lock.unlock()   // orders the reads after the loop's writes
+        XCTAssertEqual(ran, 4, "the loop has to have run")
+
+        XCTAssertEqual(vm.pollFailures, 3, "every failed round has to count")
+        // The backoff doubles per failure with 1.0–1.5x jitter: at least interval × 2^(3-1).
+        let delay = vm.lastPollDelay ?? 0
+        XCTAssertGreaterThanOrEqual(delay, interval * 4,
+                                    "the loop was rearmed with \(delay)s after 3 failures, not the backoff")
         vm.stopPolling()
-
-        lock.lock(); let times = starts; lock.unlock()
-        XCTAssertGreaterThanOrEqual(times.count, 4, "The loop has to have run")
-
-        let firstGap = times[1].timeIntervalSince(times[0])
-        let thirdGap = times[3].timeIntervalSince(times[2])
-        XCTAssertGreaterThan(thirdGap, firstGap,
-                             "Each failure must space the next round further out (\(firstGap)s then \(thirdGap)s)")
     }
 
     /// ...and a success puts the interval back, so a host that recovers is polled normally again
@@ -723,7 +720,9 @@ class PollingTests: XCTestCase {
         let lock = NSLock()
         var rounds = 0
         var pending: ((SDKError?) -> Void)?
-        XCTAssertTrue(vm.startPolling(interval: 1.0) { completion in
+        // A long interval, so a stalled runner can't let the next round come due on its own inside
+        // the window checked below: everything from the first round to the end of it must fit.
+        XCTAssertTrue(vm.startPolling(interval: 2.0) { completion in
             lock.lock(); rounds += 1; pending = completion; lock.unlock()
         })
         waitUntil({ lock.lock(); defer { lock.unlock() }; return rounds == 1 }())

@@ -85,6 +85,9 @@ class FeaturesViewModel {
     /// Consecutive failed rounds, used to grow the backoff. Reset by the first success.
     /// Readable internally so a test can assert the reset without waiting out a real backoff.
     private(set) var pollFailures = 0
+    /// The delay the loop was last rearmed with. Readable internally so a test can check the
+    /// backoff reaches the timer without timing real rounds.
+    private(set) var lastPollDelay: TimeInterval?
     private let pollQueue = DispatchQueue(label: "com.growthbook.polling", qos: .utility)
 
     /// Ceiling for the error backoff. Past this the interval stops growing, so a host that is down
@@ -306,7 +309,9 @@ class FeaturesViewModel {
         // A cancelled or replaced loop must not rearm, or stopPolling() would leave a timer behind.
         guard pollTimer === timer else { pollLock.unlock(); return }
         pollFailures = failed ? pollFailures + 1 : 0
-        let deadline = DispatchTime.now() + Self.nextPollDelay(interval: interval, failures: pollFailures)
+        let delay = Self.nextPollDelay(interval: interval, failures: pollFailures)
+        lastPollDelay = delay
+        let deadline = DispatchTime.now() + delay
         pollDeadline = deadline
         pollLock.unlock()
         timer.schedule(deadline: deadline)
