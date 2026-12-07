@@ -1255,8 +1255,9 @@ protocol GrowthBookProtocol: AnyObject {
     ///
     /// Nothing held is ever sent anywhere unless this is called. Held exposures carry the user's
     /// hash attribute and value — usually the user id — and live in memory only, for the life of
-    /// the SDK instance, up to 1000 distinct exposures (the oldest are dropped past that). If the
-    /// user declines tracking, call `discardHeldExposures()`.
+    /// the SDK instance, up to 1000 distinct exposures (the oldest are dropped past that). Only the
+    /// current user's are delivered: a change of user drops the previous one's. If the user
+    /// declines tracking, call `discardHeldExposures()`.
     /// - Parameter trackingCallback: the sink experiment exposures are reported to.
     @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
         // Held exposures are delivered after the lock is released: the app's sink may hop to

@@ -246,7 +246,7 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         let builderSink = Sink()
         let sdk = makeSDK(trackingCallback: builderSink.record)
 
-        runExperiment(sdk, key: "exp-default-sink")
+        runExperiment(sdk, key: "exp-default-sink-\(UUID().uuidString)")
 
         XCTAssertEqual(builderSink.count, 1, "Without an override the builder callback is the sink")
     }
@@ -257,7 +257,7 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         let sdk = makeSDK(trackingCallback: builderSink.record)
 
         sdk.setTrackingCallback(runtimeSink.record)
-        runExperiment(sdk, key: "exp-installed-sink")
+        runExperiment(sdk, key: "exp-installed-sink-\(UUID().uuidString)")
 
         XCTAssertEqual(runtimeSink.count, 1, "The installed callback must receive the exposure")
         XCTAssertEqual(builderSink.count, 0, "The replaced callback must stop receiving exposures")
@@ -270,11 +270,11 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         let runtimeSink = Sink()
         let sdk = makeSDK(trackingCallback: builderSink.record)
 
-        runExperiment(sdk, key: "exp-first")
+        runExperiment(sdk, key: "exp-first-\(UUID().uuidString)")
         XCTAssertEqual(builderSink.count, 1)
 
         sdk.setTrackingCallback(runtimeSink.record)
-        runExperiment(sdk, key: "exp-second")
+        runExperiment(sdk, key: "exp-second-\(UUID().uuidString)")
 
         XCTAssertEqual(runtimeSink.count, 1, "A cached context must not pin the old sink")
         XCTAssertEqual(builderSink.count, 1, "The first exposure stays with the sink that received it")
@@ -287,7 +287,7 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
         sdk.setTrackingCallback(first.record)
         sdk.setTrackingCallback(second.record)
-        runExperiment(sdk, key: "exp-last-wins")
+        runExperiment(sdk, key: "exp-last-wins-\(UUID().uuidString)")
 
         XCTAssertEqual(second.count, 1)
         XCTAssertEqual(first.count, 0)
@@ -301,7 +301,7 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
         // Run first, so the exposure this produces goes to the builder sink and cannot be confused
         // with the bridge invocation below.
-        let experiment = Experiment(key: "exp-bridge", variations: [0, 1])
+        let experiment = Experiment(key: "exp-bridge-\(UUID().uuidString)", variations: [0, 1])
         let result = runExperiment(sdk, key: experiment.key)
 
         sdk.setTrackingCallback(runtimeSink.record)
@@ -379,5 +379,69 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
         early.trackingClosure(experiment, result)
         XCTAssertEqual(sink.count, 2, "the early context's closure kept holding after the install")
+    }
+
+    /// Consent comes from the current user. A user who logs out leaves their held exposures — with
+    /// their id — behind; the next user consenting on the same instance must not send them.
+    func testAnotherUsersHeldExposuresAreNotDelivered() {
+        let sdk = makeSDK()   // attributes id = user-1
+        runExperiment(sdk, key: "previous-user-\(UUID().uuidString)")
+
+        sdk.setAttributes(attributes: ["id": "user-2"])   // logout, then the next user logs in
+        let sink = Sink()
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.count, 0, "user-1's exposure reached the sink user-2 consented to")
+    }
+
+    /// ...but an attribute change that keeps the user — a new property for the same id — keeps
+    /// their held exposures.
+    func testTheSameUsersHeldExposuresSurviveAnAttributeChange() {
+        let sdk = makeSDK()
+        runExperiment(sdk, key: "same-user-\(UUID().uuidString)")
+
+        sdk.setAttributes(attributes: ["id": "user-1", "plan": "pro"])
+        let sink = Sink()
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.count, 1)
+    }
+
+    /// An exposure the app hands to an early `Context`'s closure for another user is dropped on
+    /// delivery too, not only when the attributes change.
+    func testAnotherUsersExposureFromAnEarlyContextIsNotDelivered() {
+        let other = makeSDK()
+        other.setAttributes(attributes: ["id": "someone-else"])
+        let experiment = Experiment(key: "early-other-\(UUID().uuidString)", variations: [0, 1])
+        let foreign = other.run(experiment: experiment)   // bucketed on someone-else
+
+        let sdk = makeSDK()
+        sdk.getGBContext().trackingClosure(experiment, foreign)
+        let sink = Sink()
+        sdk.setTrackingCallback(sink.record)
+
+        XCTAssertEqual(sink.count, 0)
+    }
+
+    /// The previous user's exposures are dropped when the user changes, not only when a sink is
+    /// installed: until then they would sit in memory, with that user's id, while someone else
+    /// uses the app.
+    func testAUserChangeDropsThePreviousUsersHeldExposures() {
+        let config = GlobalConfig(apiHost: nil, clientKey: nil, encryptionKey: nil, isEnabled: true,
+                                  isQaMode: false, backgroundSync: false, stableSession: false,
+                                  remoteEval: false, trackingClosure: { _, _ in }, hasTrackingSink: false,
+                                  stickyBucketService: nil, plugins: [])
+        let manager = ContextManager(globalConfig: config,
+                                     evalData: EvaluationData(streamingHost: nil, attributes: JSON(["id": "user-1"]), forcedVariations: nil))
+        let experiment = Experiment(key: "user-change-\(UUID().uuidString)", variations: [0, 1])
+        let result = makeSDK().run(experiment: experiment)   // bucketed on id = user-1
+        manager.effectiveTrackingClosure(experiment, result)
+        XCTAssertEqual(manager.heldExposureCount, 1)
+
+        manager.updateEvalData { $0.attributes = JSON(["id": "user-1", "plan": "pro"]) }
+        XCTAssertEqual(manager.heldExposureCount, 1, "the same user keeps their exposures")
+
+        manager.updateEvalData { $0.attributes = JSON(["id": "user-2"]) }
+        XCTAssertEqual(manager.heldExposureCount, 0, "user-1's exposure stayed in memory after the switch")
     }
 }

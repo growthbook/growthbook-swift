@@ -147,10 +147,44 @@ import Foundation
     warnedDeferredEviction = false
   }
 
+  /// Whether a held exposure was bucketed on the user the attributes describe now.
+  ///
+  /// Consent is given by the current user, so only their exposures may reach the sink. An exposure
+  /// whose hash attribute no longer has the value it was bucketed on belongs to someone else — the
+  /// user before a logout — and carries that person's id. One with no hash value identifies no one.
+  private static func belongsToCurrentUser(_ result: ExperimentResult, attributes: JSON) -> Bool {
+    guard let hashAttribute = result.hashAttribute, let valueHash = result.valueHash, !valueHash.isEmpty else {
+      return true
+    }
+    return Utils.hashableValue(attributes[hashAttribute]) == valueHash
+  }
+
+  /// How many exposures are held. Internal so a test can see a user change drop them.
+  var heldExposureCount: Int {
+    deferredLock.lock(); defer { deferredLock.unlock() }
+    return deferredOrder.count
+  }
+
+  /// Drops held exposures that belong to another user. Call with the buffer's lock held.
+  private func dropOtherUsersExposuresLocked(attributes: JSON) {
+    let kept = deferredOrder.filter { key in
+      guard let (_, result) = deferredExposures[key] else { return false }
+      return Self.belongsToCurrentUser(result, attributes: attributes)
+    }
+    guard kept.count != deferredOrder.count else { return }
+    let keptKeys = Set(kept)
+    deferredExposures = deferredExposures.filter { keptKeys.contains($0.key) }
+    deferredOrder = kept
+  }
+
   /// Takes the held exposures out of the buffer, oldest first — or, when nothing is held, installs
   /// `sink` in the same step, so an exposure can't be held between the check and the install.
+  /// Exposures of a user other than the current one are dropped rather than delivered: the sink
+  /// is installed on the current user's consent, which says nothing about anyone else's.
   private func takeDeferredExposures(orInstall sink: @escaping (Experiment, ExperimentResult) -> Void) -> [(Experiment, ExperimentResult)] {
+    let attributes = evalData.evaluationAttributes
     deferredLock.lock(); defer { deferredLock.unlock() }
+    dropOtherUsersExposuresLocked(attributes: attributes)
     guard !deferredOrder.isEmpty else {
       trackingClosureOverride = sink
       return []
@@ -182,8 +216,9 @@ import Foundation
   ///
   /// The sink is installed only when the buffer is empty. Until then exposures keep being held,
   /// so one evaluated on another thread while a batch is being delivered joins the buffer behind
-  /// it rather than reaching the sink first, and the sink is never called from two threads at once
-  /// — every other call to it happens under the SDK lock.
+  /// it rather than reaching the sink first, and the SDK never calls the sink from two threads at
+  /// once — every other call it makes happens under the SDK lock. A closure the app took from
+  /// `getGBContext()` runs wherever the app calls it, as it always has.
   ///
   /// The held exposures are delivered on install rather than on the next evaluation, because there
   /// may not be one: the dedup history already counts them as reported, so re-evaluating the same
@@ -300,6 +335,13 @@ import Foundation
   public func updateEvalData(_ update: (EvaluationData) -> Void) {
     update(evalData)
     invalidateCache()
+    // A change of user — logout, then login on the same instance — must not leave the previous
+    // user's exposures, with their id, waiting for a sink the new user consents to. Dropped here
+    // rather than only on delivery, so they are not kept in memory while someone else uses the app.
+    let attributes = evalData.evaluationAttributes
+    deferredLock.lock()
+    if !deferredOrder.isEmpty { dropOtherUsersExposuresLocked(attributes: attributes) }
+    deferredLock.unlock()
   }
 
   /// Synchronizes sticky bucket assignment documents from an evaluation result.

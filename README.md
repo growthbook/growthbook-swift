@@ -451,9 +451,14 @@ it returns at once and the call already delivering hands the rest of the exposur
 **Held exposures and privacy.** Nothing held is sent anywhere unless `setTrackingCallback` is
 called. A held exposure carries the user's hash attribute and value — usually the user id — and is
 kept in memory only, for the life of the SDK instance, up to 1000 distinct exposures (the oldest
-are dropped past that, with a warning logged). Exposures are held only when the builder is given
-no callback and no plugin: a plugin already receives every exposure, so an app that tracks only
-through plugins holds nothing, as in the JS SDK.
+are dropped past that, with a warning logged). Only the current user's exposures are delivered:
+when the attributes change to another user — a logout, then a login on the same instance — the
+previous user's held exposures are dropped, since the new user's consent doesn't cover them.
+
+Exposures are held only when the builder is given no callback and no plugin: a plugin already
+receives every exposure, so an app that tracks only through plugins holds nothing, as in the JS
+SDK. That applies to any plugin, including one that ignores exposures, so an app that waits for
+consent and also registers a plugin gets no held exposures on `setTrackingCallback`.
 
 If the user declines tracking, call `discardHeldExposures()`. Exposures from later evaluations are
 held again until a sink is installed, so call it again if the user keeps declining. Discarding is
