@@ -6,6 +6,11 @@ import Foundation
     /// `Utils.initializeEvalContext`: one per `Context`, so repeated evaluations through it dedupe
     /// as they did with the old process-wide set, without one context silencing another. An SDK
     /// built from a `Context` (`GrowthBookSDK(context:)`) keeps its own history instead.
+    ///
+    /// A `Context` from `getGBContext()` gets a fresh one too, deliberately. An evaluation built
+    /// from it has no plugin registry, so sharing the SDK's history would let it mark an exposure
+    /// reported that the SDK's plugins never saw — and the SDK would then skip them for good.
+    /// Re-reporting through that internal, test-only path is the lesser fault.
     let experimentHelper = ExperimentHelper()
     /// Your api host
     public let apiHost: String?

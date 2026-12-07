@@ -48,6 +48,26 @@ final class ExperimentHelperTests: XCTestCase {
         XCTAssertFalse(helper.isTracked(experiment(key: "exp-b"), result()))
     }
 
+    /// The parts used to be concatenated bare: user `12` in `x` and user `1` in `2x` both keyed as
+    /// `id12x0`, so after a user switch the second exposure was never reported.
+    func testExposuresWhosePartsRunTogetherAreStillDifferent() {
+        let helper = ExperimentHelper()
+
+        XCTAssertFalse(helper.isTracked(experiment(key: "x"), result(variationId: 0, hashValue: "12")))
+        XCTAssertFalse(helper.isTracked(experiment(key: "2x"), result(variationId: 0, hashValue: "1")),
+                       "a different user in a different experiment, taken for the first")
+    }
+
+    /// A separator wouldn't have closed it: the hash value is the user's attribute and the key
+    /// comes from the payload, so either can contain one.
+    func testExposuresStayApartWhateverCharactersTheirPartsContain() {
+        let helper = ExperimentHelper()
+        let sep = "\u{1F}"
+
+        XCTAssertFalse(helper.isTracked(experiment(key: "c"), result(variationId: 0, hashValue: "a\(sep)b")))
+        XCTAssertFalse(helper.isTracked(experiment(key: "b\(sep)c"), result(variationId: 0, hashValue: "a")))
+    }
+
     // MARK: - Ownership
 
     /// The defect: the history used to be a process-wide singleton, so one instance's exposures

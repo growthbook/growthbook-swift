@@ -35,17 +35,17 @@ import Foundation
   private var evalData: EvaluationData
   private var cachedEvalContext: EvalContext?
 
-  /// Initializes a new ContextManager with global configuration and evaluation data.
-  ///
-  /// - Parameters:
-  ///   - globalConfig: Immutable global configuration (API host, client key, etc.)
-  ///   - evalData: Mutable evaluation data (features, attributes, etc.)
   /// Exposures already reported by this SDK instance. Owned here rather than by `GlobalConfig`:
   /// it is mutable runtime state, and a `GlobalConfig` can be built publicly and handed to two
   /// managers, which would share it again. One per manager, so one per SDK instance, and it
   /// outlives every evaluation context the manager builds.
   let experimentHelper = ExperimentHelper()
 
+  /// Initializes a new ContextManager with global configuration and evaluation data.
+  ///
+  /// - Parameters:
+  ///   - globalConfig: Immutable global configuration (API host, client key, etc.)
+  ///   - evalData: Mutable evaluation data (features, attributes, etc.)
   init(globalConfig: GlobalConfig, evalData: EvaluationData) {
     self.globalConfig = globalConfig
     self.evalData = evalData
