@@ -1278,31 +1278,8 @@ protocol GrowthBookProtocol: AnyObject {
     private func attributesDidChange(from previous: JSON) {
         refreshStickyBucketService()
         guard contextManager.getGlobalConfig().remoteEval else { return }
-        if !Self.sameJSON(contextManager.getEvaluationData().attributes, previous) {
+        if !Utils.sameJSON(contextManager.getEvaluationData().attributes, previous) {
             refreshForRemoteEval()
-        }
-    }
-
-    /// Deep equality that, unlike JSON's `==` on objects, tells a bool from a number: comparing
-    /// dictionaries goes through `NSDictionary`, where `true == 1`, so `beta: 1` → `beta: true`
-    /// read as unchanged and the remote evaluation kept the old inputs' results.
-    ///
-    /// Attributes must be JSON-representable. A value that isn't (a `Date`, any other object) is
-    /// `.unknown`, which keeps no value to compare — so it always reads as changed — and it can't
-    /// be sent in a remote-eval request either.
-    static func sameJSON(_ a: JSON, _ b: JSON) -> Bool {
-        guard a.type == b.type else { return false }
-        switch a.type {
-        case .dictionary:
-            let left = a.dictionaryValue, right = b.dictionaryValue
-            return left.count == right.count && left.allSatisfy { key, value in
-                right[key].map { sameJSON(value, $0) } ?? false
-            }
-        case .array:
-            let left = a.arrayValue, right = b.arrayValue
-            return left.count == right.count && zip(left, right).allSatisfy { sameJSON($0, $1) }
-        default:
-            return a == b
         }
     }
 
