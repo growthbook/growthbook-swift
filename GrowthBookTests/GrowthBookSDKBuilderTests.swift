@@ -617,4 +617,262 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         let roles = sdkInstance.getGBContext().attributes["user"]["roles"].arrayValue.map { $0.stringValue }
         XCTAssertEqual(roles, ["admin", "editor", "viewer"])
     }
+
+    // MARK: - updateAttributes (one-level merge)
+
+    private func makeAttributesSDK() -> GrowthBookSDK {
+        GrowthBookBuilder(apiHost: testApiHost,
+                          clientKey: testClientKey,
+                          attributes: [:],
+                          trackingCallback: { _, _ in },
+                          refreshHandler: nil,
+                          backgroundSync: false)
+            .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?))
+            .initializer()
+    }
+
+    func testUpdateAttributesMergesTopLevelKeys() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["name": "Alice", "country": "US"])
+        sdkInstance.updateAttributes(attributes: ["age": 30, "country": "DE"])
+
+        let result = sdkInstance.getGBContext().attributes
+        XCTAssertEqual(result["name"].stringValue, "Alice", "Untouched keys are kept")
+        XCTAssertEqual(result["country"].stringValue, "DE", "Existing keys are overwritten")
+        XCTAssertEqual(result["age"].intValue, 30, "New keys are added")
+    }
+
+    /// The difference from `appendAttributes`: nested values are replaced, not merged, as in the
+    /// TS SDK's `updateAttributes()`.
+    func testUpdateAttributesReplacesNestedObjectsWholesale() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["user": ["id": 1, "name": "Alice"]])
+        sdkInstance.updateAttributes(attributes: ["user": ["name": "Bob"]])
+
+        let user = sdkInstance.getGBContext().attributes["user"]
+        XCTAssertEqual(user["name"].stringValue, "Bob")
+        XCTAssertFalse(user.dictionaryValue.keys.contains("id"), "The nested object is replaced, so 'id' is gone")
+    }
+
+    /// The same inputs through both merge APIs must differ, which is why both exist.
+    func testUpdateAttributesReplacesArraysWhereAppendAttributesAppends() throws {
+        let shallow = makeAttributesSDK()
+        shallow.setAttributes(attributes: ["tags": ["a"]])
+        shallow.updateAttributes(attributes: ["tags": ["b"]])
+
+        let deep = makeAttributesSDK()
+        deep.setAttributes(attributes: ["tags": ["a"]])
+        try deep.appendAttributes(attributes: ["tags": ["b"]])
+
+        XCTAssertEqual(shallow.getGBContext().attributes["tags"].arrayValue.map { $0.stringValue }, ["b"])
+        XCTAssertEqual(deep.getGBContext().attributes["tags"].arrayValue.map { $0.stringValue }, ["a", "b"])
+    }
+
+    /// Pins that `NSNull` keeps the key with a null value. TS and Kotlin do the same; the Java SDK
+    /// removes the key instead, so this is a decision rather than an oversight to "fix".
+    func testUpdateAttributesKeepsKeyWithNullValue() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["plan": "pro", "id": "1"])
+        sdkInstance.updateAttributes(attributes: ["plan": NSNull()])
+
+        let attributes = sdkInstance.getGBContext().attributes
+        XCTAssertTrue(attributes.dictionaryValue.keys.contains("plan"), "The key is kept")
+        XCTAssertEqual(attributes["plan"].type, .null)
+        XCTAssertEqual(attributes["id"].stringValue, "1")
+    }
+
+    func testUpdateAttributesWithEmptyDictionaryChangesNothing() {
+        let sdkInstance = makeAttributesSDK()
+
+        sdkInstance.setAttributes(attributes: ["id": "1"])
+        sdkInstance.updateAttributes(attributes: [:])
+
+        XCTAssertEqual(sdkInstance.getGBContext().attributes, JSON(["id": "1"]))
+    }
+
+    func testConcurrentUpdateAttributesKeepEveryKey() {
+        let sdkInstance = makeAttributesSDK()
+        sdkInstance.setAttributes(attributes: ["base": 0])
+
+        let iterations = 200
+        DispatchQueue.concurrentPerform(iterations: iterations) { i in
+            sdkInstance.updateAttributes(attributes: ["key\(i)": i])
+            _ = sdkInstance.getGBContext().attributes["base"].intValue
+        }
+
+        let attributes = sdkInstance.getGBContext().attributes
+        XCTAssertEqual(attributes["base"].intValue, 0)
+        for i in 0..<iterations {
+            XCTAssertEqual(attributes["key\(i)"].intValue, i, "key\(i) was lost to a concurrent merge")
+        }
+    }
+
+    // MARK: - Attribute changes in remote-eval mode
+
+    private func makeRemoteEvalSDK(clientKey: String, client: MockNetworkClient, stableSession: Bool = false) -> GrowthBookSDK {
+        GrowthBookBuilder(apiHost: testApiHost,
+                          clientKey: clientKey,
+                          attributes: ["id": "u1"],
+                          trackingCallback: { _, _ in },
+                          backgroundSync: false,
+                          remoteEval: true)
+            .setStableSession(stableSession)
+            .setNetworkDispatcher(networkDispatcher: client)
+            .initializer()
+    }
+
+    /// Attributes are part of the remote-eval payload, so changing them must refetch even while
+    /// the cached evaluation is fresh, and the request must carry the new attributes.
+    func testAttributeSettersRefetchRemoteEvalWhileTheCacheIsFresh() throws {
+        let clientKey = "sdk-remote-eval-attributes"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = AttributeCapturingPostClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        XCTAssertEqual(client.callCount, 1)
+
+        sdk.refreshCache()
+        XCTAssertEqual(client.callCount, 1, "the periodic refresh honors the cache TTL")
+
+        sdk.setAttributes(attributes: ["id": "u2"])
+        XCTAssertEqual(client.callCount, 2)
+        XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
+
+        try sdk.appendAttributes(attributes: ["plan": "pro"])
+        XCTAssertEqual(client.callCount, 3)
+        XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
+        XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "pro")
+
+        sdk.updateAttributes(attributes: ["plan": "team"])
+        XCTAssertEqual(client.callCount, 4)
+        XCTAssertEqual(client.postedAttributes.last?["id"] as? String, "u2")
+        XCTAssertEqual(client.postedAttributes.last?["plan"] as? String, "team")
+    }
+
+    /// A bool and a number are different attribute values — `beta: 1` then `beta: true` must
+    /// refetch. JSON's `==` on objects goes through NSDictionary, where `true == 1`.
+    func testABoolReplacingANumberIsAChange() {
+        let clientKey = "sdk-remote-eval-bool-number"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        sdk.setAttributes(attributes: ["id": "u1", "beta": 1])
+        let before = client.callCount
+
+        sdk.setAttributes(attributes: ["id": "u1", "beta": true])
+
+        XCTAssertEqual(client.callCount, before + 1)
+    }
+
+    /// The same text in another Unicode normalization form is a different attribute value: it
+    /// hashes differently and string conditions compare code units, so it must refetch. Swift's
+    /// `==` takes "\u{E9}" and "e\u{301}" as one string.
+    func testAStringInAnotherNormalizationFormIsAChange() {
+        let clientKey = "sdk-remote-eval-normalization"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = AttributeCapturingPostClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+
+        sdk.setAttributes(attributes: ["id": "u1", "name": composed])
+        var before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u1", "name": composed])
+        XCTAssertEqual(client.callCount, before, "the same code units are no change")
+
+        sdk.setAttributes(attributes: ["id": "u1", "name": decomposed])
+        XCTAssertEqual(client.callCount, before + 1, "a top-level value in the other form")
+        XCTAssertEqual((client.postedAttributes.last?["name"] as? String)?.utf16.count, decomposed.utf16.count)
+
+        before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u1", "name": decomposed, "tags": [composed]])
+        sdk.setAttributes(attributes: ["id": "u1", "name": decomposed, "tags": [decomposed]])
+        XCTAssertEqual(client.callCount, before + 2, "a value nested in an array")
+
+        before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u1", "profile": [composed: 1]])
+        sdk.setAttributes(attributes: ["id": "u1", "profile": [decomposed: 1]])
+        XCTAssertEqual(client.callCount, before + 2, "an object key in the other form")
+    }
+
+    /// After a failed remote evaluation, re-setting the same attributes sends nothing. Retrying it
+    /// here used to send a POST on every screen while offline, each one superseding the one still
+    /// in flight; failures are the remote-eval retry's to recover, with backoff.
+    func testReSettingTheSameAttributesAfterAFailureDoesNotSendAgain() {
+        let clientKey = "sdk-remote-eval-retry-same"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+
+        client.successResponse = nil
+        client.error = SDKError.failedToLoadData
+        let before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u2"])           // a change: sent, and fails
+        let afterFailure = client.callCount
+        XCTAssertEqual(afterFailure, before + 1, "the change itself must have been sent")
+
+        for _ in 0..<3 { sdk.setAttributes(attributes: ["id": "u2"]) }
+
+        XCTAssertEqual(client.callCount, afterFailure)
+    }
+
+    /// Setting the same attributes again is served from the fresh cache, as in the JS SDK, which
+    /// keys its remote-eval cache on the attributes. Apps commonly re-set them on every screen.
+    func testUnchangedAttributesDoNotRefetchRemoteEval() throws {
+        let clientKey = "sdk-remote-eval-attributes-unchanged"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        XCTAssertEqual(client.callCount, 1)
+
+        sdk.setAttributes(attributes: ["id": "u1"])
+        try sdk.appendAttributes(attributes: ["id": "u1"])
+        sdk.updateAttributes(attributes: ["id": "u1"])
+        XCTAssertEqual(client.callCount, 1)
+    }
+
+    /// Under stableSession the result of a refetch couldn't be applied, so attribute changes
+    /// don't send one once the session is established, like the other setters.
+    func testStableSessionAttributeSettersDoNotRefetchRemoteEval() throws {
+        let clientKey = "sdk-remote-eval-attributes-stable"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client, stableSession: true)
+        XCTAssertEqual(client.callCount, 1)
+
+        sdk.setAttributes(attributes: ["id": "u2"])
+        try sdk.appendAttributes(attributes: ["plan": "pro"])
+        sdk.updateAttributes(attributes: ["plan": "team"])
+        XCTAssertEqual(client.callCount, 1)
+    }
+
+    /// A merge that throws leaves the attributes unchanged, so there is nothing to refetch.
+    func testFailedAppendAttributesDoesNotRefetchRemoteEval() {
+        let clientKey = "sdk-remote-eval-attributes-throw"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        XCTAssertEqual(client.callCount, 1)
+
+        XCTAssertThrowsError(try sdk.appendAttributes(attributes: ["not", "a", "map"]))
+        XCTAssertEqual(client.callCount, 1)
+    }
+}
+
+/// Records the attributes of each remote-eval POST, then answers like `MockNetworkClient`.
+private class AttributeCapturingPostClient: MockNetworkClient {
+    var postedAttributes: [[String: Any]] = []
+
+    override func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+        postedAttributes.append(params["attributes"] as? [String: Any] ?? [:])
+        super.consumePOSTRequest(url: url, params: params, successResult: successResult, errorResult: errorResult)
+    }
 }

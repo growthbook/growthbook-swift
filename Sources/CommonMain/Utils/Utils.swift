@@ -233,6 +233,38 @@ public class Utils {
             return nil
         }
     }
+
+    /// Deep equality that, unlike JSON's `==` on objects and arrays, tells a bool from a number:
+    /// SwiftyJSON compares those through `NSDictionary` / `NSArray`, where `true == 1`, so
+    /// `["beta": 1]` and `["beta": true]` compare equal. Top-level scalars are fine with `==`,
+    /// which checks the type first; this applies the same rule all the way down.
+    ///
+    /// Strings and object keys are compared by UTF-16 code units, as hashing and the condition
+    /// operators compare them: Swift's `==` takes "\u{E9}" and "e\u{301}" as one string, but they
+    /// hash differently, so a change between the two forms is a change.
+    ///
+    /// Values must be JSON-representable. One that isn't (a `Date`, any other object) is
+    /// `.unknown`, which keeps no value to compare, so it never equals anything.
+    static func sameJSON(_ a: JSON, _ b: JSON) -> Bool {
+        guard a.type == b.type else { return false }
+        switch a.type {
+        case .dictionary:
+            let left = a.dictionaryValue, right = b.dictionaryValue
+            guard left.count == right.count else { return false }
+            // `right[key]` would also find a key in the other normalization form.
+            let rightKeys = Set(right.keys.map { Array($0.utf16) })
+            return left.allSatisfy { key, value in
+                rightKeys.contains(Array(key.utf16)) && (right[key].map { sameJSON(value, $0) } ?? false)
+            }
+        case .array:
+            let left = a.arrayValue, right = b.arrayValue
+            return left.count == right.count && zip(left, right).allSatisfy { sameJSON($0, $1) }
+        case .string:
+            return Common.sameCodeUnits(a.stringValue, b.stringValue)
+        default:
+            return a == b
+        }
+    }
     
     ///Returns tuple out of 2 elements: the attribute itself an its hash value
     static func getHashAttribute(attr: String?, fallback: String? = nil, attributes: JSON) -> (hashAttribute: String, hashValue: String) {

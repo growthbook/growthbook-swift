@@ -164,6 +164,32 @@ func isOn(feature id: String) -> Bool
 func setEncryptedFeatures(encryptedString: String, encryptionKey: String, subtle: CryptoProtocol? = nil)
 ```
 
+- Updating user attributes at runtime. There are three APIs with different semantics:
+
+  - `setAttributes(attributes:)` **replaces** the whole attribute map — anything not included is dropped.
+  - `updateAttributes(attributes:)` **merges one level deep**: new keys are added, existing keys are overwritten, untouched keys are kept, and nested objects and arrays are replaced wholesale. This matches the TS SDK's `updateAttributes()`. An `NSNull` value keeps the key with a null value rather than removing it (as in TS and Kotlin; the Java SDK removes it) — to remove a key, rebuild the map with `setAttributes`.
+  - `appendAttributes(attributes:)` **merges deeply**: nested objects are merged recursively and arrays are **appended**.
+
+  The two merge APIs differ on nested values:
+
+  | Existing | Merged in | `updateAttributes` | `appendAttributes` |
+  | --- | --- | --- | --- |
+  | `["tags": ["a"]]` | `["tags": ["b"]]` | `["tags": ["b"]]` | `["tags": ["a", "b"]]` |
+  | `["user": ["id": 1, "name": "Alice"]]` | `["user": ["name": "Bob"]]` | `["user": ["name": "Bob"]]` | `["user": ["id": 1, "name": "Bob"]]` |
+
+  In remote-eval mode all three trigger a fresh remote evaluation when the attributes actually change, since attributes are part of the evaluation request (except under `stableSession` once the session is established). Re-setting the same values sends nothing, after a failed evaluation too; attribute values must be JSON values (a `Date` or other object always counts as changed and can't be sent).
+
+```swift
+sdkInstance.setAttributes(attributes: ["id": "1"])
+// Replaces everything — attributes are now { "id": "1" }
+
+sdkInstance.updateAttributes(attributes: ["plan": "pro"])
+// One-level merge — attributes are now { "id": "1", "plan": "pro" }
+
+try sdkInstance.appendAttributes(attributes: ["plan": "pro"])
+// Deep merge — same result here; differs once nested values are involved
+```
+
 
 ## Models
 
@@ -436,7 +462,7 @@ This mode brings the security benefits of a backend SDK to the front end by eval
 
 You must enable Remote Evaluation in your SDK Connection settings. Cloud customers are also required to self-host a GrowthBook Proxy Server or custom remote evaluation backend.
 
-To use Remote Evaluation, add the `remoteEval: true` property to your SDK instance. A new evaluation API call will be made any time a user attribute or other dependency changes. You may optionally limit these API calls to specific attribute changes by setting the `cacheKeyAttributes` property (an array of attribute names that, when changed, trigger a new evaluation call).
+To use Remote Evaluation, add the `remoteEval: true` property to your SDK instance. A new evaluation API call will be made any time a user attribute or other dependency changes.
 
 ```swift
 var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>, clientKey: <GrowthBook/ClientKey>, attributes: <[String: Any]>, trackingCallback: { experiment, experimentResult in 
