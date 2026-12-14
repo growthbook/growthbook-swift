@@ -7,9 +7,9 @@ import Foundation
 /// `ClientOptions`. Not `GlobalConfig`: that is immutable and publicly constructible, so one
 /// config handed to two SDKs would share the history again. It must not be shared between
 /// instances or rebuilt with the evaluation context: sharing lets one instance silence another,
-/// and rebuilding on every `setAttributes` would re-report every exposure. The reference SDK draws the same two lines — its
-/// `trackedExperiments` is a field on the `GrowthBook` instance, handed to the user context by
-/// reference and cleared in `destroy()`.
+/// and rebuilding on every `setAttributes` would re-report every exposure. The reference SDK
+/// draws the same two lines — its `trackedExperiments` is a field on the `GrowthBook` instance,
+/// handed to the user context by reference and cleared in `destroy()`.
 internal class ExperimentHelper {
 
     private var trackedExperiments: Set<ExposureKey> = []
