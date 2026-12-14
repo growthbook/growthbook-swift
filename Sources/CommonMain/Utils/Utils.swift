@@ -484,7 +484,8 @@ public class Utils {
                                     stickyBucketService: context.stickyBucketService,
                                     isQaMode: context.isQaMode,
                                     url: context.url,
-                                    trackingClosure: context.trackingClosure)
+                                    trackingClosure: context.trackingClosure,
+                                    experimentHelper: context.experimentHelper)
         
         let globalContext = GlobalContext(features: context.features,
                                           savedGroups: context.savedGroups,

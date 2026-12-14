@@ -18,7 +18,8 @@ class UtilsStickyBucketTests: XCTestCase {
             isEnabled: true,
             stickyBucketService: stickyService,
             isQaMode: false,
-            trackingClosure: { _, _ in }
+            trackingClosure: { _, _ in },
+            experimentHelper: ExperimentHelper()
         )
         return EvalContext(
             globalContext: globalContext,

@@ -35,6 +35,12 @@ import Foundation
   private var evalData: EvaluationData
   private var cachedEvalContext: EvalContext?
 
+  /// Exposures already reported by this SDK instance. Owned here rather than by `GlobalConfig`:
+  /// it is mutable runtime state, and a `GlobalConfig` can be built publicly and handed to two
+  /// managers, which would share it again. One per manager, so one per SDK instance, and it
+  /// outlives every evaluation context the manager builds.
+  let experimentHelper = ExperimentHelper()
+
   /// Initializes a new ContextManager with global configuration and evaluation data.
   ///
   /// - Parameters:
@@ -192,7 +198,8 @@ import Foundation
       isQaMode: globalConfig.isQaMode,
       url: evalData.url,
       trackingClosure: globalConfig.trackingClosure,
-      pluginRegistry: globalConfig.pluginRegistry
+      pluginRegistry: globalConfig.pluginRegistry,
+      experimentHelper: experimentHelper
     )
     
     // GlobalContext is created from evalData.features, evalData.savedGroups and
