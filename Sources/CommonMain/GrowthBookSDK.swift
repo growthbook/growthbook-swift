@@ -809,8 +809,9 @@ protocol GrowthBookProtocol: AnyObject {
     /// leaves the stream alone.
     ///
     /// - Returns: whether a loop started now. False, with a log line, when no interval is
-    ///   configured, there is no `apiHost` and `clientKey` to poll, or a loop is already running — and when the stream is open, in which case the
-    ///   request is kept and polling starts by itself if the stream drops.
+    ///   configured, there is no `apiHost` and `clientKey` to poll, or a loop is already
+    ///   running — and when the stream is open, in which case the request is kept and polling
+    ///   starts by itself if the stream drops.
     @discardableResult
     @objc public func startPolling() -> Bool {
         withLock {
