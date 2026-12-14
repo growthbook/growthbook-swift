@@ -459,7 +459,6 @@ class FeaturesViewModel {
                     if let features = crypto.getFeaturesFromEncryptedFeatures(encryptedString: encryptedString, encryptionKey: encryptionKey) {
                         saveFeatures(features)
                         delegate?.featuresFetchedSuccessfully(features: features, isRemote: true)
-                featuresApplied = true
                         featuresApplied = true
                     } else {
                         let error: SDKError = .failedEncryptedFeatures
