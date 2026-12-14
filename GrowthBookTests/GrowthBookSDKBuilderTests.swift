@@ -768,6 +768,37 @@ class GrowthBookSDKBuilderTests: XCTestCase {
         XCTAssertEqual(client.callCount, before + 1)
     }
 
+    /// The same text in another Unicode normalization form is a different attribute value: it
+    /// hashes differently and string conditions compare code units, so it must refetch. Swift's
+    /// `==` takes "\u{E9}" and "e\u{301}" as one string.
+    func testAStringInAnotherNormalizationFormIsAChange() {
+        let clientKey = "sdk-remote-eval-normalization"
+        CachingManager(apiKey: clientKey).clearCache()
+        defer { CachingManager(apiKey: clientKey).clearCache() }
+        let client = AttributeCapturingPostClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeRemoteEvalSDK(clientKey: clientKey, client: client)
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+
+        sdk.setAttributes(attributes: ["id": "u1", "name": composed])
+        var before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u1", "name": composed])
+        XCTAssertEqual(client.callCount, before, "the same code units are no change")
+
+        sdk.setAttributes(attributes: ["id": "u1", "name": decomposed])
+        XCTAssertEqual(client.callCount, before + 1, "a top-level value in the other form")
+        XCTAssertEqual((client.postedAttributes.last?["name"] as? String)?.utf16.count, decomposed.utf16.count)
+
+        before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u1", "name": decomposed, "tags": [composed]])
+        sdk.setAttributes(attributes: ["id": "u1", "name": decomposed, "tags": [decomposed]])
+        XCTAssertEqual(client.callCount, before + 2, "a value nested in an array")
+
+        before = client.callCount
+        sdk.setAttributes(attributes: ["id": "u1", "profile": [composed: 1]])
+        sdk.setAttributes(attributes: ["id": "u1", "profile": [decomposed: 1]])
+        XCTAssertEqual(client.callCount, before + 2, "an object key in the other form")
+    }
+
     /// After a failed remote evaluation, re-setting the same attributes sends nothing. Retrying it
     /// here used to send a POST on every screen while offline, each one superseding the one still
     /// in flight; failures are the remote-eval retry's to recover, with backoff.
