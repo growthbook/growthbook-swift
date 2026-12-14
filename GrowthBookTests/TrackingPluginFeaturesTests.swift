@@ -29,6 +29,7 @@ final class TrackingPluginFeaturesTests: XCTestCase {
     /// what was buffered rather than about timing.
     private func makePlugin(
         dedupeCacheSize: Int = GrowthBookTrackingPlugin.Config.defaultDedupeCacheSize,
+        dedupeKeyAttributes: [String] = GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes,
         enableFeatureUsageEvents: Bool = true,
         into recorder: Recorder
     ) -> GrowthBookTrackingPlugin {
@@ -37,6 +38,7 @@ final class TrackingPluginFeaturesTests: XCTestCase {
                 batchSize: 10_000,
                 batchTimeout: 600,
                 dedupeCacheSize: dedupeCacheSize,
+                dedupeKeyAttributes: dedupeKeyAttributes,
                 enableFeatureUsageEvents: enableFeatureUsageEvents
             )
         ) { request, completion in
@@ -108,18 +110,314 @@ final class TrackingPluginFeaturesTests: XCTestCase {
         XCTAssertEqual(recorder.events.count, 3)
     }
 
-    /// Attributes are deliberately outside the key: a feature evaluation carries no unit identity,
-    /// so keying on them would defeat deduping for any app that updates attributes.
-    func testAttributeChangesDoNotMakeAnEvaluationLookNew() {
+    /// Feature usage belongs to whoever was evaluated, and nothing in the event itself says who
+    /// that was. Two people reading the same flag to the same value are two evaluations, not a
+    /// repeat of one — so the attributes are part of the key.
+    func testADifferentUserReadingTheSameFlagIsReported() {
         let recorder = Recorder()
         let plugin = makePlugin(into: recorder)
         plugin.initialize(clientKey: "sdk-test")
 
-        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["plan": "free"]))
-        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["plan": "pro"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "user-A"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "user-B"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2,
+                       "The second user's evaluation is dropped before it is ever queued")
+    }
+
+    /// The flip side: the same user re-reading the same flag is still one event. Deduping has to
+    /// keep working, or a flag read on every screen floods the ingestor.
+    func testTheSameUserRereadingTheSameFlagIsStillDeduped() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        for _ in 0..<5 {
+            plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                      attributes: JSON(["id": "user-A", "plan": "pro"]))
+        }
         plugin.close()
 
         XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// The key is a serialization of a dictionary, and dictionary ordering is not stable between
+    /// encodes. Without sorting, the same user would look like a new one at random.
+    func testAttributeOrderDoesNotSplitTheKey() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: ["id", "plan", "country"], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "plan": "pro", "country": "UA"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["country": "UA", "id": "user-A", "plan": "pro"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["plan": "pro", "country": "UA", "id": "user-A"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// Nested attributes have to sort too, or an app that nests its user object gets the same
+    /// random re-reporting one level down.
+    func testNestedAttributeOrderDoesNotSplitTheKey() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: ["user"], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["user": ["id": "A", "tier": "gold"]]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["user": ["tier": "gold", "id": "A"]]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// The nested test above only proves anything if an object attribute gives an identity: two
+    /// different users nested under it must not collapse into one.
+    func testAnObjectAttributeConfiguredAsTheIdentityTellsUsersApart() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: ["user"], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["user": ["id": "A"]]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["user": ["id": "B"]]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2)
+    }
+
+    /// A numeric id and its string form are the same user, as bucketing treats them; the ingest
+    /// envelope already writes identifiers as strings.
+    func testANumericIdAndItsStringFormAreTheSameUser() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": 123]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "123"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    // MARK: - Missing-identity warning
+
+    /// Fires once for a key none of whose attributes are set, however many evaluations follow.
+    func testTheMissingIdentityWarningFiresOnceForAMisconfiguredKey() {
+        let plugin = makePlugin(dedupeKeyAttributes: ["userId"], into: Recorder())
+        plugin.initialize(clientKey: "sdk-test")
+
+        for user in ["a", "b", "c"] {
+            plugin.onFeatureEvaluated(featureKey: "flag", result: featureResult(), attributes: JSON(["id": user]))
+        }
+        plugin.flush()
+
+        XCTAssertEqual(plugin.noIdentityWarnings, 1)
+        plugin.close()
+    }
+
+    /// Never while the attributes are still empty — an app loading its user evaluates once before
+    /// `setAttributes` — nor while a configured key holds a logged-out placeholder, nor when
+    /// nothing is being collapsed, nor when the identity is present.
+    func testTheMissingIdentityWarningStaysQuietWhenNothingIsMisconfigured() {
+        let cases: [(String, GrowthBookTrackingPlugin, JSON)] = [
+            ("empty attributes", makePlugin(into: Recorder()), JSON([String: JSON]())),
+            ("identity present", makePlugin(into: Recorder()), JSON(["id": "a"])),
+            ("logged-out placeholder", makePlugin(into: Recorder()), JSON(["id": "", "appVersion": "1.0"])),
+            ("dedupe off", makePlugin(dedupeCacheSize: 0, dedupeKeyAttributes: ["userId"], into: Recorder()), JSON(["id": "a"])),
+            ("no identity asked for", makePlugin(dedupeKeyAttributes: [], into: Recorder()), JSON(["id": "a"])),
+        ]
+        for (label, plugin, attributes) in cases {
+            plugin.initialize(clientKey: "sdk-test")
+            plugin.onFeatureEvaluated(featureKey: "flag", result: featureResult(), attributes: attributes)
+            plugin.flush()
+            XCTAssertEqual(plugin.noIdentityWarnings, 0, label)
+            plugin.close()
+        }
+    }
+
+    /// Identity follows bucketing's rules: a logged-out placeholder (`id: ""`), zero or a bool is
+    /// no identity, so it can't make every logged-out user one "user".
+    func testPlaceholderIdsAreNoIdentity() {
+        let result = featureResult()
+        for placeholder in [JSON(""), JSON(0), JSON(true)] {
+            let event = FeatureEvaluatedEvent(featureKey: "my-flag", result: result, attributes: JSON(["id": placeholder]))
+            XCTAssertNil(event.identity, "\(placeholder) must not count as a user")
+        }
+    }
+
+    /// A plugin that builds the event itself, without saying which attributes identify the user,
+    /// gets the tracking plugin's default identity rather than none — none was the bug.
+    func testTheEventsOwnInitialiserDefaultsToTheStandardIdentity() {
+        let result = featureResult()
+        let a = FeatureEvaluatedEvent(featureKey: "my-flag", result: result, attributes: JSON(["id": "A"]))
+        let b = FeatureEvaluatedEvent(featureKey: "my-flag", result: result, attributes: JSON(["id": "B"]))
+        XCTAssertNotEqual(a.dedupeKey, b.dedupeKey)
+    }
+
+    /// The reason the key is narrowed to the identifying attributes rather than taking the whole
+    /// map. `sessionCount`, `appVersion`, `lastSeen` move on their own; keying on all of them
+    /// would re-report every feature on every move — the same churn that keeps exposures off the
+    /// attribute map.
+    func testAnUnrelatedAttributeChangeDoesNotReReportUsage() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "sessionCount": 1, "appVersion": "1.0"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "sessionCount": 2, "appVersion": "1.1"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1, "Only the identifying attributes may split the key")
+    }
+
+    /// The default covers the identifiers the ingest envelope already treats as identity, so an
+    /// app keyed on `user_id`, `device_id` or `anonymous_id` rather than `id` is told apart
+    /// without configuring anything.
+    func testTheDefaultTellsUsersApartByAnyStandardIdentifier() {
+        for key in ["id", "user_id", "device_id", "anonymous_id"] {
+            let recorder = Recorder()
+            let plugin = makePlugin(into: recorder)
+            plugin.initialize(clientKey: "sdk-test")
+
+            plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON([key: "A"]))
+            plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON([key: "B"]))
+            plugin.close()
+
+            XCTAssertEqual(recorder.events.count, 2, "Two users identified by \(key) collapsed into one")
+        }
+    }
+
+    /// ...and leaves out the identifiers that move within a session. `session_id` and `page_id`
+    /// are identity columns in the envelope too, but keying on them would re-report every
+    /// feature on every new session or page.
+    func testTheDefaultIgnoresIdentifiersThatMoveWithinASession() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "session_id": "s1", "page_id": "p1"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(),
+                                  attributes: JSON(["id": "user-A", "session_id": "s2", "page_id": "p2"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// An app that identifies its users by something other than `id` has to say so — otherwise the
+    /// configured attribute is absent, nothing identifies the event, and users collapse again.
+    func testTheIdentifyingAttributesAreConfigurable() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: ["userId"], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["userId": "A"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["userId": "B"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2)
+    }
+
+    /// `Config` cannot cross into Objective-C, so the identifying attributes need an initialiser of
+    /// their own there; the original one keeps its selector and the default.
+    func testObjectiveCInitialisersConfigureTheIdentifyingAttributes() {
+        let custom = GrowthBookTrackingPlugin(ingestorHost: "https://ingest.example.com", batchSize: 10,
+                                              batchTimeout: 1, dedupeCacheSize: 10,
+                                              dedupeKeyAttributes: ["accountId"],
+                                              enableFeatureUsageEvents: true)
+        XCTAssertEqual(custom.config.dedupeKeyAttributes, ["accountId"])
+
+        let legacy = GrowthBookTrackingPlugin(ingestorHost: "https://ingest.example.com", batchSize: 10,
+                                              batchTimeout: 1, dedupeCacheSize: 10,
+                                              enableFeatureUsageEvents: true)
+        XCTAssertEqual(legacy.config.dedupeKeyAttributes,
+                       GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes)
+        custom.close()
+        legacy.close()
+    }
+
+    /// Configuring none restores the reference SDK's single-user default: no identity in the key.
+    func testNoIdentifyingAttributesMeansNoIdentityInTheKey() {
+        let recorder = Recorder()
+        let plugin = makePlugin(dedupeKeyAttributes: [], into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "user-A"]))
+        plugin.onFeatureEvaluated(featureKey: "my-flag", result: featureResult(), attributes: JSON(["id": "user-B"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// Exposures are left alone. `hashAttribute` and `hashValue` are already part of an exposure's
+    /// properties, so its identity is the bucketing unit — keying it on the whole attribute map
+    /// would re-report one assignment every time an unrelated attribute moved.
+    func testAnUnrelatedAttributeChangeDoesNotReReportAnExposure() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        let exp = experiment(key: "dedupe-exposure-attrs")
+        plugin.onExperimentViewed(experiment: exp, result: experimentResult(hashValue: "user-A"),
+                                  attributes: JSON(["id": "user-A", "plan": "free"]))
+        plugin.onExperimentViewed(experiment: exp, result: experimentResult(hashValue: "user-A"),
+                                  attributes: JSON(["id": "user-A", "plan": "pro"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 1)
+    }
+
+    /// The whole bug through the public API: one SDK, one plugin, a login. Multi-user support is
+    /// not needed to hit it — `setAttributes` after a user switch is enough.
+    func testSwitchingUserWithSetAttributesReportsBothUsers() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+
+        let payload = #"{"features":{"paywall":{"defaultValue":true}}}"#.data(using: .utf8)!
+        let sdk = GrowthBookBuilder(
+            apiHost: "https://host.com",
+            clientKey: "sdk-test",
+            attributes: ["id": "user-A"],
+            features: payload,
+            trackingCallback: { _, _ in },
+            backgroundSync: false,
+            ttlSeconds: 60
+        )
+        .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: nil, error: nil))
+        .addPlugin(plugin)
+        .initializer()
+
+        _ = sdk.isOn(feature: "paywall")
+        sdk.setAttributes(attributes: ["id": "user-B"])
+        _ = sdk.isOn(feature: "paywall")
+
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2,
+                       "After a login the second user's feature usage is never ingested")
+    }
+
+    /// ...but two bucketing units are still two exposures.
+    func testTwoBucketingUnitsAreTwoExposures() {
+        let recorder = Recorder()
+        let plugin = makePlugin(into: recorder)
+        plugin.initialize(clientKey: "sdk-test")
+
+        let exp = experiment(key: "dedupe-exposure-units")
+        plugin.onExperimentViewed(experiment: exp, result: experimentResult(hashValue: "user-A"),
+                                  attributes: JSON(["id": "user-A"]))
+        plugin.onExperimentViewed(experiment: exp, result: experimentResult(hashValue: "user-B"),
+                                  attributes: JSON(["id": "user-B"]))
+        plugin.close()
+
+        XCTAssertEqual(recorder.events.count, 2)
     }
 
     func testDedupingCanBeTurnedOff() {

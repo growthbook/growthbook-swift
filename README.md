@@ -591,6 +591,7 @@ let plugin = GrowthBookTrackingPlugin(config: .init(
     batchSize: 100,
     batchTimeout: 10,
     dedupeCacheSize: 1000,
+    dedupeKeyAttributes: ["id", "user_id", "device_id", "anonymous_id"],
     enableFeatureUsageEvents: true
 ))
 ```
@@ -601,11 +602,12 @@ let plugin = GrowthBookTrackingPlugin(config: .init(
 | `batchSize` | `100` | Send once this many events are buffered |
 | `batchTimeout` | `10` | Seconds between timed sends; also caps how long `flush`/`close` block |
 | `dedupeCacheSize` | `1000` | Recent events remembered when suppressing duplicates; `0` disables deduping |
+| `dedupeKeyAttributes` | `["id", "user_id", "device_id", "anonymous_id"]` | Attributes that identify who a feature evaluation belongs to; the only attributes in its dedupe key |
 | `enableFeatureUsageEvents` | `true` | When false, stop reporting feature evaluations |
 
-**Deduplication.** A flag read on every screen produces the same event over and over, so identical exposures and evaluations are suppressed. The key is the event name plus the event's own fields — deliberately not the attributes, since a feature evaluation carries no unit identity and keying on attributes would defeat deduping for any app that updates them. Events from `logEvent` are never deduplicated: the app chose to send each one.
+**Deduplication.** A flag read on every screen produces the same event over and over, so identical exposures and evaluations are suppressed. The key is the event name plus the event's own fields. An exposure's fields already say who it belongs to (`hashAttribute`, `hashValue`). A feature evaluation's don't, so its key also carries the attributes named in `dedupeKeyAttributes` — only those, so attributes that move on their own (`sessionCount`, `appVersion`) don't re-report every feature. Events from `logEvent` are never deduplicated: the app chose to send each one.
 
-> **Switching users.** Because attributes are outside the key, calling `setAttributes` to switch user does not reset deduplication: an evaluation already seen for the previous user is suppressed for the next one, for as long as it stays in the cache. This matches the JS SDK. If your app signs users in and out and you need every user's first evaluation recorded, set `dedupeCacheSize: 0` to send everything.
+> **Switching users.** Calling `setAttributes` to switch user records the new user's evaluations separately, as long as the attribute that identifies your users is in `dedupeKeyAttributes`. The default covers `id`, `user_id`, `device_id` and `anonymous_id`. An app that identifies users by `userId`, `accountId` or any other spelling must add it — matching is exact and case-sensitive, and only top-level attributes count — or its users are deduplicated together again; the plugin logs a warning once when none is present. Prefer a scalar: an object named there is keyed whole, so a field inside it that moves (`lastSeen`) re-reports every feature. Keys are per user, so an app that evaluates for many users in one process may want a larger `dedupeCacheSize`. This goes further than the single-user JS SDK, whose default key has no identity; and unlike JS, the option applies to feature evaluations only.
 
 **Turning off usage events.** `enableFeatureUsageEvents: false` drops feature evaluations only. Experiment exposures and custom events still send, so you keep your experiment data while shedding the much larger volume of usage events.
 

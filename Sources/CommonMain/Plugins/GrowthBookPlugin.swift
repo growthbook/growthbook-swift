@@ -75,15 +75,24 @@ public enum IngestEvent: Encodable {
 
 /// Builds the string two identical events must agree on.
 ///
-/// Only the name and the event's own fields go in — deliberately not the attributes. A feature
-/// evaluation carries no unit identity of its own, so including attributes would make every
-/// attribute change look like a new event; the reference SDK draws the line in the same place.
+/// The name and the event's own fields go in, plus `identity` for events that name no unit of
+/// their own. An exposure names the unit it was bucketed on — `hashAttribute` and `hashValue` are
+/// part of its properties — so it needs no help here, and keying it on the whole attribute map
+/// would re-report one assignment every time an unrelated attribute moved. A feature evaluation
+/// names nothing, so without `identity` two people reading the same flag collapse into one event
+/// and the second person is never reported.
+///
 /// Keys are sorted because dictionary ordering is not guaranteed between encodes, and two
 /// serializations of the same evaluation that differ only in key order would never match.
-func ingestDedupeKey<Properties: Encodable>(eventName: String, properties: Properties) -> String? {
+func ingestDedupeKey<Properties: Encodable>(
+    eventName: String,
+    properties: Properties,
+    identity: JSON? = nil
+) -> String? {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    guard let data = try? encoder.encode(DedupeKeyInput(eventName: eventName, properties: properties)) else {
+    let input = DedupeKeyInput(eventName: eventName, properties: properties, identity: identity)
+    guard let data = try? encoder.encode(input) else {
         return nil
     }
     return String(data: data, encoding: .utf8)
@@ -92,6 +101,8 @@ func ingestDedupeKey<Properties: Encodable>(eventName: String, properties: Prope
 private struct DedupeKeyInput<Properties: Encodable>: Encodable {
     let eventName: String
     let properties: Properties
+    /// Omitted entirely when absent, so an event that needs no identity keys exactly as before.
+    let identity: JSON?
 }
 
 /// The envelope every ingested event is wrapped in.
@@ -242,14 +253,50 @@ public struct FeatureEvaluatedEvent: Encodable {
     private let properties: Properties
     public let attributes: JSON
 
-    var dedupeKey: String? { ingestDedupeKey(eventName: Self.eventName, properties: properties) }
+    /// The identifying attributes this event belongs to, or nil when none were configured or none
+    /// were present. Only these enter the dedupe key — see `Config.dedupeKeyAttributes`.
+    let identity: JSON?
+
+    /// Keyed on who was evaluated as well as on the evaluation: feature usage belongs to someone,
+    /// and nothing in the event itself says who.
+    var dedupeKey: String? {
+        ingestDedupeKey(eventName: Self.eventName, properties: properties, identity: identity)
+    }
 
     public func encode(to encoder: Encoder) throws {
         try IngestEnvelope(eventName: Self.eventName, properties: properties, attributes: attributes)
             .encode(to: encoder)
     }
 
+    /// The public initialiser, unchanged from before identity existed so prebuilt callers keep
+    /// their symbol. The event's identity is the tracking plugin's default; the dedupe key it
+    /// feeds is internal to the SDK.
     public init(featureKey: String, result: FeatureResult, attributes: JSON) {
+        self.init(featureKey: featureKey, result: result, attributes: attributes,
+                  dedupeKeyAttributes: GrowthBookTrackingPlugin.Config.defaultDedupeKeyAttributes)
+    }
+
+    /// - Parameter dedupeKeyAttributes: which attributes identify the unit this evaluation
+    ///   belongs to. Narrowing to these rather than taking the whole map is what keeps an
+    ///   unrelated attribute moving — `sessionCount`, `appVersion` — from re-reporting every
+    ///   feature.
+    ///
+    /// A scalar counts as identity on the same terms as for bucketing (`Utils.hashableValue`): a
+    /// number is keyed as its string form, so `id: 123` and `id: "123"` are one user, and an empty
+    /// string, zero or a bool is no identity — a logged-out placeholder like `id: ""` must not make
+    /// every logged-out user one. An object or array configured as the identity is keyed as it is,
+    /// whole — see `GrowthBookTrackingPlugin.Config.dedupeKeyAttributes`.
+    init(featureKey: String, result: FeatureResult, attributes: JSON, dedupeKeyAttributes: [String]) {
+        var identifying: [String: JSON] = [:]
+        for key in dedupeKeyAttributes {
+            let value = attributes[key]
+            switch value.type {
+            case .dictionary, .array: identifying[key] = value
+            default:
+                if let scalar = Utils.hashableValue(value) { identifying[key] = JSON(scalar) }
+            }
+        }
+        self.identity = identifying.isEmpty ? nil : JSON(identifying)
         self.properties = Properties(
             feature: featureKey,
             value: result.value,
