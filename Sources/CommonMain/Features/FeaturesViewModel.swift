@@ -225,7 +225,7 @@ class FeaturesViewModel {
                 guard isCurrent else { return }
                 switch result {
                 case .success(let data):
-                    self.prepareFeaturesData(data: data)
+                    self.prepareFeaturesData(data: data, isRemoteEval: true)
                 case .failure(let error):
                     logger.error("Failed get features: \(error.localizedDescription)")
                     let error: SDKError = .failedToLoadData
@@ -260,7 +260,9 @@ class FeaturesViewModel {
     }
 
     /// Cache API Response and push success event
-    func prepareFeaturesData(data: Data) {
+    /// - Parameter isRemoteEval: the reply is a remote evaluation, which carries only features and
+    ///   experiments (proxy-eval), so a section it lacks says nothing about the payload's.
+    func prepareFeaturesData(data: Data, isRemoteEval: Bool = false) {
         // Call Success Delegate with mention of data available with remote
         var occurredError: SDKError? = nil
         defer {
@@ -340,7 +342,7 @@ class FeaturesViewModel {
                 delegate?.savedGroupsCleared(isRemote: true)
             }
 
-            applyInterleavings(from: jsonPetitions, occurredError: &occurredError)
+            applyInterleavings(from: jsonPetitions, isRemoteEval: isRemoteEval, occurredError: &occurredError)
 
             if let encryptedContextualBandits = jsonPetitions.encryptedContextualBandits, !encryptedContextualBandits.isEmpty {
                 let crypto = Crypto()
@@ -385,11 +387,14 @@ class FeaturesViewModel {
     /// failure ends the payload early, so a bandit error can't leave these features paired with an
     /// earlier payload's interleavings.
     ///
-    /// A payload without them clears them, so a stopped experiment stops being drafted. Encrypted
-    /// ones that can't be opened are an error and keep the previous definitions, as for saved
-    /// groups. A section that isn't a JSON object is treated as none: definitions are optional,
-    /// and a malformed one must not cost the features it arrived with.
-    private func applyInterleavings(from model: FeaturesDataModel, occurredError: inout SDKError?) {
+    /// A payload without them clears them, so a stopped experiment stops being drafted — except a
+    /// remote-evaluation reply, which never carries them (proxy-eval returns only features and
+    /// experiments): clearing on it would drop, on the first attribute change, the definitions a
+    /// preloaded payload or the cache supplied. Encrypted ones that can't be opened are an error
+    /// and keep the previous definitions, as for saved groups. A section that isn't a JSON object
+    /// is treated as none: definitions are optional, and a malformed one must not cost the
+    /// features it arrived with.
+    private func applyInterleavings(from model: FeaturesDataModel, isRemoteEval: Bool, occurredError: inout SDKError?) {
         if let encryptedInterleavings = model.encryptedInterleavings, !encryptedInterleavings.isEmpty {
             if let encryptionKey, !encryptionKey.isEmpty,
                let interleavings = Crypto().getInterleavingsFromEncrypted(encryptedString: encryptedInterleavings, encryptionKey: encryptionKey),
@@ -407,7 +412,7 @@ class FeaturesViewModel {
                 manager.saveContent(fileName: Constants.interleavingsCache, content: data)
             }
             delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: true)
-        } else {
+        } else if !isRemoteEval {
             manager.saveContent(fileName: Constants.interleavingsCache, content: Data())
             delegate?.interleavingsCleared(isRemote: true)
         }

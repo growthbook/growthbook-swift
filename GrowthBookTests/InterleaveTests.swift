@@ -87,6 +87,29 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(manager.getContent(fileName: Constants.interleavingsCache), Data())
     }
 
+    /// A remote-evaluation reply carries only features and experiments (proxy-eval), so it must not
+    /// clear the definitions a preloaded payload supplied.
+    func testARemoteEvalReplyKeepsTheDefinitions() {
+        let clientKey = "interleave-remote-eval"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let evaluated = #"{"features":{"$interleave:search":{"defaultValue":{"interleave":true}}},"experiments":[]}"#
+        let client = MockNetworkClient(successResponse: evaluated, error: nil)
+        let sdk = GrowthBookBuilder(apiHost: testApiHost, clientKey: clientKey, attributes: ["id": "u1"],
+                                    features: Self.payload().data(using: .utf8)!, trackingCallback: { _, _ in },
+                                    backgroundSync: false, remoteEval: true)
+            .setNetworkDispatcher(networkDispatcher: client)
+            .initializer()
+        let before = client.callCount
+
+        sdk.refreshForRemoteEval()
+
+        XCTAssertGreaterThan(client.callCount, before, "re-evaluated remotely")
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
+        XCTAssertTrue(try draft(sdk).inExperiment)
+    }
+
     func testAMalformedSectionCountsAsNoneWithoutCostingTheFeatures() {
         let sdk = preloaded(Self.payload(interleavings: #""not an object""#))
         XCTAssertTrue(sdk.getInterleaveRankers().isEmpty)
@@ -327,6 +350,24 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(defaultInterleaveItemId(Product(id: "p")), "", "a struct needs getItemId")
     }
 
+    /// 0 and 1 are ids, not booleans; JSON's `true` is not an id.
+    func testNumericZeroAndOneAreIds() throws {
+        XCTAssertEqual(defaultInterleaveItemId(NSNumber(value: 0)), "0")
+        XCTAssertEqual(defaultInterleaveItemId(NSNumber(value: 1)), "1")
+        XCTAssertEqual(defaultInterleaveItemId(["id": NSNumber(value: 1)] as [String: Any]), "1")
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data("[true, 1, 0]".utf8)) as? [Any])
+        XCTAssertEqual(parsed.map { defaultInterleaveItemId($0) }, ["", "1", "0"])
+    }
+
+    /// Integer ids past 2^53 keep every digit, so two products never share an id.
+    func testLargeIntegerIdsStayExact() {
+        XCTAssertEqual(defaultInterleaveItemId(Int64(1_234_567_890_123_456_789)), "1234567890123456789")
+        XCTAssertEqual(defaultInterleaveItemId(Int64(1_234_567_890_123_456_790)), "1234567890123456790")
+        XCTAssertEqual(defaultInterleaveItemId(UInt64.max), "18446744073709551615")
+        XCTAssertEqual(defaultInterleaveItemId(NSNumber(value: Int64(9_007_199_254_740_993))), "9007199254740993")
+        XCTAssertEqual(defaultInterleaveItemId(["id": Int64(9_007_199_254_740_993)] as [String: Any]), "9007199254740993")
+    }
+
     func testJSNumberStrings() {
         XCTAssertEqual(jsNumberString(123), "123")
         XCTAssertEqual(jsNumberString(-0.0), "0")
@@ -339,6 +380,11 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(jsNumberString(1e21), "1e+21")
         XCTAssertEqual(jsNumberString(1.5e300), "1.5e+300")
         XCTAssertEqual(jsNumberString(123456.789), "123456.789")
+        // Whole numbers between Int64's limit and 1e21, which once trapped
+        XCTAssertEqual(jsNumberString(1e20), "100000000000000000000")
+        XCTAssertEqual(jsNumberString(9.3e18), "9300000000000000000")
+        XCTAssertEqual(jsNumberString(-1e19), "-10000000000000000000")
+        XCTAssertEqual(jsNumberString(1_152_921_504_606_846_976), "1152921504606847000")
     }
 
     func testANegativeMaxItemsCountsAsZero() throws {

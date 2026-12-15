@@ -574,7 +574,7 @@ let result = try await sdkInstance.interleave(
 sdkInstance.logEvent("Product Clicked", properties: result.eventProperties(itemId: product.id))
 ```
 
-On iOS 12 and other targets without Swift concurrency, use the completion-handler form, whose `getList` reports each list to a completion. `interleave` is Swift only: its item type is generic, which Objective-C can't express.
+On iOS 12 and other targets without Swift concurrency, use the completion-handler form, whose `getList` reports each list to a completion. Interleaving is Swift only: `interleave`'s item type is generic, which Objective-C can't express, and the rest of the API (rankers, exposures) only serves it.
 
 - Each drafted impression is reported, with no de-duplication, as an `Interleave Exposure` event to the plugins — the built-in tracking plugin records it — and to the handler set with `GrowthBookBuilder.setInterleaveExposureHandler(_:)`. A warning is logged once if nothing receives it.
 - Pass a `rankingId` per query or impression: it seeds the draft, so reusing it (say, across pages) replays the same list. It defaults to a random UUID.

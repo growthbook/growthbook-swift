@@ -292,33 +292,59 @@ func teamDraft(ids: [[String]], firstPicker: (Int) -> Int, maxItems: Int?) -> [D
 /// The id of an item that carries its own, as the reference SDK reads it: strings and numbers are
 /// their own ids, and a JSON object or dictionary uses its `id` field. Empty for anything else
 /// (a struct, a bool), which then needs `getItemId`.
+///
+/// Integers keep every digit, unlike in JS: a Swift `Int64` id past 2^53 is exact, and rounding it
+/// through a double would give two products one id, and an exposure an id the app never logs.
 func defaultInterleaveItemId(_ item: Any) -> String {
+    // A Swift Bool would otherwise bridge to an NSNumber below
+    if type(of: item) == Bool.self { return "" }
     switch item {
     case let string as String:
         return string
-    case is Bool:
-        // Before the number case: a Bool bridges to NSNumber
-        return ""
+    case let integer as any BinaryInteger:
+        return "\(integer)"
     case let json as JSON:
         switch json.type {
-        case .string, .number: return jsString(json)
+        case .string: return json.stringValue
+        case .number: return json.number.map(numberId) ?? ""
         case .dictionary: return idField(json["id"])
         default: return ""
         }
     case let number as NSNumber:
-        return jsNumberString(number.doubleValue)
+        return numberId(number)
     case let dictionary as [String: Any]:
-        return dictionary["id"].map { idField(JSON($0)) } ?? ""
+        return dictionary["id"].map { defaultIdField($0) } ?? ""
     default:
         return ""
     }
 }
 
-/// JS `String(item.id)`, with a missing or null id as no id.
+/// A dictionary's `id` value: a string or number as `defaultInterleaveItemId` reads one, anything
+/// else as JS `String(id)`.
+private func defaultIdField(_ id: Any) -> String {
+    if id is NSNull { return "" }
+    if id is String || id is NSNumber || id is any BinaryInteger {
+        return defaultInterleaveItemId(id)
+    }
+    return idField(JSON(id))
+}
+
+/// JS `String(item.id)`, with a missing or null id as no id. Numbers as `numberId`.
 private func idField(_ id: JSON) -> String {
     switch id.type {
     case .null, .unknown: return ""
+    case .number: return id.number.map(numberId) ?? ""
     default: return jsString(id)
+    }
+}
+
+/// An NSNumber as an id: a boolean (`true` from JSON) is none, an integer keeps every digit, and a
+/// fraction prints as JS would.
+private func numberId(_ number: NSNumber) -> String {
+    if CFGetTypeID(number) == CFBooleanGetTypeID() { return "" }
+    switch String(cString: number.objCType) {
+    case "c", "C", "s", "S", "i", "I", "l", "L", "q", "Q": return number.stringValue
+    default: return jsNumberString(number.doubleValue)
     }
 }
 
@@ -361,7 +387,9 @@ func jsString(_ value: JSON) -> String {
 func jsNumberString(_ number: Double) -> String {
     if number.isNaN { return "NaN" }
     if number.isInfinite { return number < 0 ? "-Infinity" : "Infinity" }
-    if number == number.rounded(), abs(number) < 1e21 {
+    // Every integer below 2^53 converts exactly; larger ones take the general path below, which
+    // also keeps clear of Int64's limit
+    if number == number.rounded(), abs(number) < 9_007_199_254_740_992 {
         // -0 prints as 0 in JS
         return String(Int64(number))
     }
