@@ -13,6 +13,9 @@ protocol FeaturesFlowDelegate: AnyObject {
     func contextualBanditsCleared(isRemote: Bool)
     /// A payload arrived that carries no saved groups at all — neither plain nor encrypted.
     func savedGroupsCleared(isRemote: Bool)
+    func interleavingsFetchedSuccessfully(interleavings: JSON, isRemote: Bool)
+    /// A payload arrived that carries no interleaving definitions — neither plain nor encrypted.
+    func interleavingsCleared(isRemote: Bool)
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool)
     /// Runs `body` under the lock that guards the delegate's state, so a check and the update it
     /// guards can't interleave with other updates.
@@ -24,6 +27,9 @@ extension FeaturesFlowDelegate {
     func contextualBanditsCleared(isRemote: Bool) {}
     /// Default no-op: only GrowthBookSDK owns saved-group state.
     func savedGroupsCleared(isRemote: Bool) {}
+    /// Default no-ops: only GrowthBookSDK owns interleaving state.
+    func interleavingsFetchedSuccessfully(interleavings: JSON, isRemote: Bool) {}
+    func interleavingsCleared(isRemote: Bool) {}
     func performLocked(_ body: () -> Void) { body() }
 }
 
@@ -165,6 +171,20 @@ class FeaturesViewModel {
                       let encryptedString = String(data: contextualBanditsData, encoding: .utf8),
                       let contextualBandits = Crypto().getContextualBanditsFromEncryptedFeatures(encryptedString: encryptedString, encryptionKey: encryptionKey) {
                 delegate?.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: false)
+            }
+        }
+
+        if let interleavingsData = manager.getContent(fileName: Constants.interleavingsCache) {
+            if interleavingsData.isEmpty {
+                delegate?.interleavingsCleared(isRemote: false)
+            } else if let interleavings = try? JSONDecoder().decode(JSON.self, from: interleavingsData),
+                      interleavings.type == .dictionary {
+                delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false)
+            } else if let encryptionKey, !encryptionKey.isEmpty,
+                      let encryptedString = String(data: interleavingsData, encoding: .utf8),
+                      let interleavings = Crypto().getInterleavingsFromEncrypted(encryptedString: encryptedString, encryptionKey: encryptionKey),
+                      interleavings.type == .dictionary {
+                delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false)
             }
         }
         return occurredError
@@ -320,6 +340,8 @@ class FeaturesViewModel {
                 delegate?.savedGroupsCleared(isRemote: true)
             }
 
+            applyInterleavings(from: jsonPetitions, occurredError: &occurredError)
+
             if let encryptedContextualBandits = jsonPetitions.encryptedContextualBandits, !encryptedContextualBandits.isEmpty {
                 let crypto = Crypto()
                 if let encryptionKey, !encryptionKey.isEmpty,
@@ -358,5 +380,36 @@ class FeaturesViewModel {
             return
         }
     }
-    
+
+    /// Applies and caches the payload's interleaving definitions. Runs before the bandits, whose
+    /// failure ends the payload early, so a bandit error can't leave these features paired with an
+    /// earlier payload's interleavings.
+    ///
+    /// A payload without them clears them, so a stopped experiment stops being drafted. Encrypted
+    /// ones that can't be opened are an error and keep the previous definitions, as for saved
+    /// groups. A section that isn't a JSON object is treated as none: definitions are optional,
+    /// and a malformed one must not cost the features it arrived with.
+    private func applyInterleavings(from model: FeaturesDataModel, occurredError: inout SDKError?) {
+        if let encryptedInterleavings = model.encryptedInterleavings, !encryptedInterleavings.isEmpty {
+            if let encryptionKey, !encryptionKey.isEmpty,
+               let interleavings = Crypto().getInterleavingsFromEncrypted(encryptedString: encryptedInterleavings, encryptionKey: encryptionKey),
+               interleavings.type == .dictionary {
+                if let data = encryptedInterleavings.data(using: .utf8) {
+                    manager.saveContent(fileName: Constants.interleavingsCache, content: data)
+                }
+                delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: true)
+            } else {
+                occurredError = occurredError ?? .failedParsedEncryptedData
+                logger.error("Failed get interleavings from encrypted interleavings")
+            }
+        } else if let interleavings = model.interleavings, interleavings.type == .dictionary {
+            if let data = try? JSONEncoder().encode(interleavings) {
+                manager.saveContent(fileName: Constants.interleavingsCache, content: data)
+            }
+            delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: true)
+        } else {
+            manager.saveContent(fileName: Constants.interleavingsCache, content: Data())
+            delegate?.interleavingsCleared(isRemote: true)
+        }
+    }
 }

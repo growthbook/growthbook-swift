@@ -1,0 +1,379 @@
+import XCTest
+
+@testable import GrowthBook
+
+/// The SDK side of interleaving that the shared cases don't reach: how definitions arrive, are
+/// cached and locked, how exposures reach plugins, and the callback and async plumbing.
+class InterleaveTests: XCTestCase {
+
+    private let encryptionKey = "BhB1wORFmZLTDjbvstvS8w=="
+    private let testApiHost = "https://host.com"
+    /// What the SDK's refresh handler runs; swapped per wait, since the handler is fixed at build time.
+    private var onRefresh: () -> Void = {}
+
+    private static let flag = #""$interleave:search":{"defaultValue":"popular","rules":[{"id":"$interleave:search","force":{"interleave":true},"coverage":1,"hashAttribute":"id","seed":"s","hashVersion":2}]}"#
+
+    private static func definition(trackingKey: String = "search-tk") -> String {
+        #"{"search":{"trackingKey":"\#(trackingKey)","hashAttribute":"id","seed":"s","variations":[{"key":"popular","config":{"list":"popular"}},{"key":"buyers","config":{"list":"buyers"}}]}}"#
+    }
+
+    private static func payload(interleavings: String? = definition()) -> String {
+        let section = interleavings.map { #","interleavings":\#($0)"# } ?? ""
+        return #"{"features":{\#(flag)}\#(section)}"#
+    }
+
+    private let lists: [String: [String]] = ["popular": ["a", "b", "c"], "buyers": ["x", "b", "y"]]
+
+    private func makeNetworkSDK(clientKey: String, client: NetworkProtocol, stableSession: Bool = false,
+                                encryptionKey: String? = nil) -> GrowthBookSDK {
+        let loaded = expectation(description: "loaded")
+        loaded.assertForOverFulfill = false
+        onRefresh = { loaded.fulfill() }
+        let sdk = GrowthBookBuilder(apiHost: testApiHost, clientKey: clientKey, encryptionKey: encryptionKey,
+                                    attributes: ["id": "u1"], trackingCallback: { _, _ in },
+                                    backgroundSync: false, ttlSeconds: 0)
+            .setStableSession(stableSession)
+            .setRefreshHandler(refreshHandler: { [weak self] _ in self?.onRefresh() })
+            .setNetworkDispatcher(networkDispatcher: client)
+            .initializer()
+        wait(for: [loaded], timeout: 2)
+        return sdk
+    }
+
+    private func refresh(_ sdk: GrowthBookSDK, client: MockNetworkClient, with response: String) {
+        let refreshed = expectation(description: "refreshed")
+        refreshed.assertForOverFulfill = false
+        client.successResponse = response
+        onRefresh = { refreshed.fulfill() }
+        sdk.refreshCache()
+        wait(for: [refreshed], timeout: 2)
+    }
+
+    private func preloaded(_ payload: String) -> GrowthBookSDK {
+        GrowthBookBuilder(features: payload.data(using: .utf8)!, attributes: ["id": "u1"],
+                          trackingCallback: { _, _ in }, refreshHandler: nil, backgroundSync: false)
+            .initializer()
+    }
+
+    // MARK: - Payload, cache and stableSession
+
+    func testFetchedInterleavingsAreAppliedAndCachedForTheNextLaunch() {
+        let clientKey = "interleave-cache-round-trip"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: MockNetworkClient(successResponse: Self.payload(), error: nil))
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").map(\.key), ["popular", "buyers"])
+
+        // A later launch that can't reach the network gets them from the cache
+        let offline = makeNetworkSDK(clientKey: clientKey,
+                                     client: MockNetworkClient(successResponse: nil, error: SDKError.failedToLoadData))
+        XCTAssertEqual(offline.getInterleaveRankers(forKey: "search").map(\.key), ["popular", "buyers"])
+    }
+
+    func testAPayloadWithoutInterleavingsClearsThemAndTheirCache() {
+        let clientKey = "interleave-cleared"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let client = MockNetworkClient(successResponse: Self.payload(), error: nil)
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: client)
+        XCTAssertFalse(sdk.getInterleaveRankers().isEmpty)
+
+        refresh(sdk, client: client, with: Self.payload(interleavings: nil))
+
+        XCTAssertTrue(sdk.getInterleaveRankers().isEmpty, "a stopped experiment stops being drafted")
+        XCTAssertEqual(manager.getContent(fileName: Constants.interleavingsCache), Data())
+    }
+
+    func testAMalformedSectionCountsAsNoneWithoutCostingTheFeatures() {
+        let sdk = preloaded(Self.payload(interleavings: #""not an object""#))
+        XCTAssertTrue(sdk.getInterleaveRankers().isEmpty)
+        XCTAssertTrue(sdk.evalFeature(id: "$interleave:search").value?["interleave"].boolValue ?? false)
+    }
+
+    func testEncryptedInterleavingsAreDecryptedAndCachedEncrypted() throws {
+        let clientKey = "interleave-encrypted"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let encrypted = try encrypt(Self.definition())
+        let payload = #"{"features":{\#(Self.flag)},"encryptedInterleavings":"\#(encrypted)"}"#
+
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: MockNetworkClient(successResponse: payload, error: nil),
+                                 encryptionKey: encryptionKey)
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
+        XCTAssertEqual(manager.getContent(fileName: Constants.interleavingsCache), encrypted.data(using: .utf8),
+                       "kept encrypted at rest, as the other sections")
+
+        let offline = makeNetworkSDK(clientKey: clientKey,
+                                     client: MockNetworkClient(successResponse: nil, error: SDKError.failedToLoadData),
+                                     encryptionKey: encryptionKey)
+        XCTAssertEqual(offline.getInterleaveRankers(forKey: "search").count, 2)
+    }
+
+    func testUnreadableEncryptedInterleavingsKeepThePreviousOnes() {
+        let clientKey = "interleave-unreadable"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let client = MockNetworkClient(successResponse: Self.payload(), error: nil)
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: client, encryptionKey: encryptionKey)
+
+        refresh(sdk, client: client,
+                with: #"{"features":{\#(Self.flag)},"encryptedInterleavings":"bad.cipher"}"#)
+
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2,
+                       "an error, not a payload without interleavings")
+    }
+
+    func testStableSessionKeepsTheSessionsInterleavings() {
+        let clientKey = "interleave-stable-session"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let client = MockNetworkClient(successResponse: Self.payload(interleavings: Self.definition(trackingKey: "first")), error: nil)
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: client, stableSession: true)
+
+        refresh(sdk, client: client, with: Self.payload(interleavings: Self.definition(trackingKey: "second")))
+        XCTAssertEqual(try draft(sdk).trackingProps["experiment_id"], "first")
+
+        refresh(sdk, client: client, with: Self.payload(interleavings: nil))
+        XCTAssertEqual(try draft(sdk).trackingProps["experiment_id"], "first", "not cleared mid-session either")
+    }
+
+    func testWithoutStableSessionANewPayloadReplacesTheDefinitions() {
+        let clientKey = "interleave-replaced"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let client = MockNetworkClient(successResponse: Self.payload(interleavings: Self.definition(trackingKey: "first")), error: nil)
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: client)
+
+        refresh(sdk, client: client, with: Self.payload(interleavings: Self.definition(trackingKey: "second")))
+
+        XCTAssertEqual(try draft(sdk).trackingProps["experiment_id"], "second")
+    }
+
+    func testRankersNeedTheirFlagAndTwoVariations() {
+        let ranker = #"{"key":"a","config":{}}"#
+        let interleavings = #"{"search":\#(Self.definition().dropFirst(#"{"search":"#.count).dropLast()),"#
+            + #""three":{"trackingKey":"t","hashAttribute":"id","seed":"s","variations":[\#(ranker),\#(ranker),\#(ranker)]},"#
+            + #""noflag":{"trackingKey":"t","hashAttribute":"id","seed":"s","variations":[\#(ranker),\#(ranker)]}}"#
+        let sdk = preloaded(#"{"features":{\#(Self.flag),"$interleave:three":{"defaultValue":"a"}},"interleavings":\#(interleavings)}"#)
+
+        XCTAssertEqual(Array(sdk.getInterleaveRankers().keys), ["search"])
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").last?.config, JSON(["list": "buyers"]))
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "three"), [])
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "noflag"), [], "a definition that outlived its flag")
+    }
+
+    // MARK: - Exposures
+
+    func testADraftIsLoggedToPluginsAsAnInterleaveExposure() throws {
+        let plugin = EventRecorder()
+        let sdk = GrowthBookBuilder(features: Self.payload().data(using: .utf8)!, attributes: ["id": "u1"],
+                                    trackingCallback: { _, _ in }, refreshHandler: nil, backgroundSync: false)
+            .addPlugin(plugin)
+            .initializer()
+
+        let result = try draft(sdk, rankingId: "r1")
+
+        let event = try XCTUnwrap(plugin.events.first { $0.name == InterleaveExposure.eventName })
+        XCTAssertEqual(event.properties["experimentId"], "search-tk")
+        XCTAssertEqual(event.properties["rankingId"], "r1")
+        XCTAssertEqual(event.properties["hashAttribute"], "id")
+        XCTAssertEqual(event.properties["hashValue"], "u1")
+        XCTAssertEqual(event.properties["items"].arrayValue.map { $0["itemId"].stringValue },
+                       result.result)
+        XCTAssertGreaterThan(event.properties["timestamp"].int64Value, 1_700_000_000_000, "milliseconds")
+        XCTAssertEqual(event.attributes["id"], "u1")
+    }
+
+    func testANonInterleavedListReportsNothing() throws {
+        let plugin = EventRecorder()
+        let sdk = GrowthBookBuilder(features: Self.payload().data(using: .utf8)!, attributes: ["id": "u1"],
+                                    trackingCallback: { _, _ in }, refreshHandler: nil, backgroundSync: false)
+            .addPlugin(plugin)
+            .initializer()
+
+        let result = try draft(sdk, enabled: false)
+
+        XCTAssertEqual(result.reason, .disabled)
+        XCTAssertFalse(plugin.events.contains { $0.name == InterleaveExposure.eventName })
+    }
+
+    func testEventPropertiesCarryTheTrackingPropsOnlyWhenInterleaved() throws {
+        let sdk = preloaded(Self.payload())
+        XCTAssertEqual(try draft(sdk, rankingId: "r1").eventProperties(itemId: "a") as? [String: String],
+                       ["item_id": "a", "experiment_id": "search-tk", "ranking_id": "r1"])
+        XCTAssertEqual(try draft(sdk, enabled: false).eventProperties(itemId: "a") as? [String: String],
+                       ["item_id": "a"])
+    }
+
+    // MARK: - Completion-handler plumbing
+
+    func testTheDraftWaitsForBothRankersInWhateverOrderTheyAnswer() {
+        let sdk = preloaded(Self.payload())
+        var pending: [String: (Result<[String], Error>) -> Void] = [:]
+        var outcome: Result<InterleaveResult<String>, Error>?
+
+        sdk.interleave(key: "search", fallbackConfig: [:], rankingId: "r1",
+                       getList: { config, completion in pending[config["list"].stringValue] = completion },
+                       completion: { outcome = $0 })
+
+        XCTAssertEqual(Set(pending.keys), ["popular", "buyers"], "both rankers asked at once")
+        pending["buyers"]?(.success(lists["buyers"]!))
+        XCTAssertNil(outcome, "still waiting for the control")
+        pending["popular"]?(.success(lists["popular"]!))
+        XCTAssertEqual(try outcome?.get().inExperiment, true)
+    }
+
+    func testTheControlsFailureIsTheCallersOnceTheSecondRankerHasAnswered() {
+        let sdk = preloaded(Self.payload())
+        var pending: [String: (Result<[String], Error>) -> Void] = [:]
+        var outcome: Result<InterleaveResult<String>, Error>?
+        sdk.interleave(key: "search", fallbackConfig: [:],
+                       getList: { config, completion in pending[config["list"].stringValue] = completion },
+                       completion: { outcome = $0 })
+
+        pending["popular"]?(.failure(URLError(.timedOut)))
+        XCTAssertNil(outcome, "settles both before deciding, as the reference SDK")
+        pending["buyers"]?(.success(lists["buyers"]!))
+
+        guard case .failure(let error)? = outcome else { return XCTFail("expected the control's error") }
+        XCTAssertEqual((error as? URLError)?.code, .timedOut)
+    }
+
+    func testARepeatedReportIsIgnored() {
+        let sdk = preloaded(Self.payload())
+        var completions = 0
+        sdk.interleave(key: "search", fallbackConfig: [:],
+                       getList: { [lists] config, completion in
+                           let list = lists[config["list"].stringValue]!
+                           completion(.success(list))
+                           completion(.success(list))
+                       },
+                       completion: { _ in completions += 1 })
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testTheCompletionHandlerAndAsyncFormsDraftTheSameList() async throws {
+        let sdk = preloaded(Self.payload())
+        let callback = try draft(sdk, rankingId: "same")
+        let async = try await sdk.interleave(key: "search", fallbackConfig: [:], rankingId: "same",
+                                             getList: { [lists] (config: JSON) async throws -> [String] in
+                                                 lists[config["list"].stringValue]!
+                                             })
+        XCTAssertEqual(async.result, callback.result)
+        XCTAssertTrue(async.inExperiment)
+    }
+
+    func testAsyncCancelsTheSecondRankerWhenTheControlThrows() async {
+        let sdk = preloaded(Self.payload())
+        let cancelled = expectation(description: "second ranker cancelled")
+        do {
+            _ = try await sdk.interleave(key: "search", fallbackConfig: [:], getList: { (config: JSON) async throws -> [String] in
+                if config["list"] == "popular" { throw URLError(.timedOut) }
+                do {
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                } catch {
+                    cancelled.fulfill()
+                    throw error
+                }
+                return []
+            })
+            XCTFail("expected the control's error")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        await fulfillment(of: [cancelled], timeout: 2)
+    }
+
+    /// The README's example, so it keeps compiling: struct items with `getItemId`, an async ranker.
+    func testTheReadmeExample() async throws {
+        struct Product { let id: String }
+        let sdkInstance = preloaded(#"{"features":{"$interleave:search-ranking":{"defaultValue":{"interleave":true}}},"interleavings":{"search-ranking":{"trackingKey":"tk","hashAttribute":"id","seed":"s","variations":[{"key":"v1","config":{"algorithm":"v1"}},{"key":"v2","config":{"algorithm":"v2"}}]}}}"#)
+        let rank = { (algorithm: String) async throws -> [Product] in
+            algorithm == "v1" ? [Product(id: "a"), Product(id: "b")] : [Product(id: "c"), Product(id: "a")]
+        }
+
+        let result = try await sdkInstance.interleave(
+            key: "search-ranking",
+            fallbackConfig: ["algorithm": "v1"],
+            getItemId: { (product: Product) in product.id }
+        ) { config in
+            try await rank(config["algorithm"].stringValue)
+        }
+
+        XCTAssertTrue(result.inExperiment)
+        XCTAssertEqual(Set(result.result.map(\.id)), ["a", "b", "c"])
+    }
+
+    // MARK: - JS value rules
+
+    func testDefaultItemIds() {
+        XCTAssertEqual(defaultInterleaveItemId("a"), "a")
+        XCTAssertEqual(defaultInterleaveItemId(42), "42")
+        XCTAssertEqual(defaultInterleaveItemId(1.5), "1.5")
+        XCTAssertEqual(defaultInterleaveItemId(true), "", "a bool is not an id")
+        XCTAssertEqual(defaultInterleaveItemId(["id": "p1", "name": "x"] as [String: Any]), "p1")
+        XCTAssertEqual(defaultInterleaveItemId(["id": 7] as [String: Any]), "7")
+        XCTAssertEqual(defaultInterleaveItemId(["name": "x"] as [String: Any]), "")
+        XCTAssertEqual(defaultInterleaveItemId(JSON(["id": "j1"])), "j1")
+        XCTAssertEqual(defaultInterleaveItemId(JSON(3)), "3")
+        struct Product { let id: String }
+        XCTAssertEqual(defaultInterleaveItemId(Product(id: "p")), "", "a struct needs getItemId")
+    }
+
+    func testJSNumberStrings() {
+        XCTAssertEqual(jsNumberString(123), "123")
+        XCTAssertEqual(jsNumberString(-0.0), "0")
+        XCTAssertEqual(jsNumberString(1.5), "1.5")
+        XCTAssertEqual(jsNumberString(0.1 + 0.2), "0.30000000000000004")
+        XCTAssertEqual(jsNumberString(0.00001), "0.00001")
+        XCTAssertEqual(jsNumberString(0.000001), "0.000001")
+        XCTAssertEqual(jsNumberString(1e-7), "1e-7")
+        XCTAssertEqual(jsNumberString(-2.5e-8), "-2.5e-8")
+        XCTAssertEqual(jsNumberString(1e21), "1e+21")
+        XCTAssertEqual(jsNumberString(1.5e300), "1.5e+300")
+        XCTAssertEqual(jsNumberString(123456.789), "123456.789")
+    }
+
+    func testANegativeMaxItemsCountsAsZero() throws {
+        let sdk = preloaded(Self.payload())
+        XCTAssertEqual(try draft(sdk, maxItems: -1).result, [])
+    }
+
+    // MARK: - Helpers
+
+    /// Draws with the completion-handler API against `lists`, which answer synchronously.
+    private func draft(_ sdk: GrowthBookSDK, rankingId: String? = nil, enabled: Bool = true,
+                       maxItems: Int? = nil) throws -> InterleaveResult<String> {
+        var outcome: Result<InterleaveResult<String>, Error>?
+        sdk.interleave(key: "search", fallbackConfig: [:], rankingId: rankingId, enabled: enabled, maxItems: maxItems,
+                       getList: { [lists] config, completion in completion(.success(lists[config["list"].stringValue] ?? [])) },
+                       completion: { outcome = $0 })
+        return try XCTUnwrap(outcome).get()
+    }
+
+    private func encrypt(_ plainText: String) throws -> String {
+        let keyBytes = [UInt8](Data(base64Encoded: encryptionKey)!)
+        let iv = [UInt8]("0123456789abcdef".utf8)
+        let cipher = try Crypto().encrypt(key: keyBytes, iv: iv, plainText: [UInt8](plainText.utf8))
+        return "\(Data(iv).base64EncodedString()).\(Data(cipher).base64EncodedString())"
+    }
+
+    private final class EventRecorder: GrowthBookPlugin {
+        struct Event { let name: String; let properties: JSON; let attributes: JSON }
+        private let lock = NSLock()
+        private var recorded: [Event] = []
+        var events: [Event] { lock.lock(); defer { lock.unlock() }; return recorded }
+
+        func logEvent(eventName: String, properties: JSON?, attributes: JSON?) {
+            lock.lock(); defer { lock.unlock() }
+            recorded.append(Event(name: eventName, properties: properties ?? JSON(), attributes: attributes ?? JSON()))
+        }
+    }
+}

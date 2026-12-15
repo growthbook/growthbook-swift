@@ -37,6 +37,10 @@ public final class PluginRegistry {
         for plugin in plugins { plugin.onFeatureEvaluated(featureKey: featureKey, result: result, attributes: attributes) }
     }
 
+    /// Whether any plugin is registered. The protocol's methods all have default no-ops, so this
+    /// can't tell whether one records custom events — only whether there is anything to ask.
+    var isEmpty: Bool { plugins.isEmpty }
+
     func logEvent(eventName: String, properties: JSON?, attributes: JSON?) {
         guard isOpen else { return }
         for plugin in plugins { plugin.logEvent(eventName: eventName, properties: properties, attributes: attributes) }

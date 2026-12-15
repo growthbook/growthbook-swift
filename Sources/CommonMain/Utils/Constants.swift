@@ -11,6 +11,8 @@ public enum Constants {
 
     public static let contextualBanditsCache = "ContextualBanditsCache"
 
+    static let interleavingsCache = "InterleavingsCache"
+
     /// Attribute holding the ids of the remote saved groups the user is in. Internal attributes start
     /// with `__gb_`, matching GrowthBook's back end.
     public static let remoteGroupIdsAttribute = "__gb_remoteGroupIds"

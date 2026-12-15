@@ -54,6 +54,9 @@ import Foundation
   }
   /// Contextual bandit definitions from the feature payload, keyed by bandit ref
   public var contextualBandits: JSON?
+  /// Interleaving experiment definitions from the feature payload, keyed by experiment key.
+  /// Evaluation doesn't read them; `GrowthBookSDK.interleave` does.
+  var interleavings: JSON?
 
   public var url: String? = nil
 

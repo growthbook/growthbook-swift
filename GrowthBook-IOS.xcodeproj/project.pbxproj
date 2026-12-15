@@ -10,6 +10,10 @@
 		15147AEF2F7E746400FC9112 /* GrowthBookModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15147AEE2F7E746300FC9112 /* GrowthBookModel.swift */; };
 		231FB2292910F78D0035546E /* json.json in Resources */ = {isa = PBXBuildFile; fileRef = 84391F2628016C85003309DC /* json.json */; };
 		843317122910F78D0035546E /* local-cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 8433171328016C85003309DC /* local-cases.json */; };
+		84D1A0012FC0000100AA0001 /* Interleave.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84D1A0022FC0000100AA0001 /* Interleave.swift */; };
+		84D1A0032FC0000100AA0001 /* InterleaveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84D1A0042FC0000100AA0001 /* InterleaveTests.swift */; };
+		84D1A0052FC0000100AA0001 /* InterleaveSpecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84D1A0062FC0000100AA0001 /* InterleaveSpecTests.swift */; };
+		84D1A0072FC0000100AA0001 /* interleave-cases.json in Resources */ = {isa = PBXBuildFile; fileRef = 84D1A0082FC0000100AA0001 /* interleave-cases.json */; };
 		5D5EAD1D2EF1DEA70049F432 /* LruETagCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D5EAD1C2EF1DEA70049F432 /* LruETagCache.swift */; };
 		5D5EAD1F2EF1DED60049F432 /* LruETagCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D5EAD1E2EF1DED60049F432 /* LruETagCacheTests.swift */; };
 		84095C792817EC7800ADDF19 /* JsonManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84095C772817EAB700ADDF19 /* JsonManager.swift */; };
@@ -186,6 +190,10 @@
 		B1A0000000000000000C0008 /* UtilityMethodsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UtilityMethodsTests.swift; sourceTree = "<group>"; };
 		84391F2628016C85003309DC /* json.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = json.json; sourceTree = "<group>"; };
 		8433171328016C85003309DC /* local-cases.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = "local-cases.json"; sourceTree = "<group>"; };
+		84D1A0022FC0000100AA0001 /* Interleave.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Interleave.swift; sourceTree = "<group>"; };
+		84D1A0042FC0000100AA0001 /* InterleaveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterleaveTests.swift; sourceTree = "<group>"; };
+		84D1A0062FC0000100AA0001 /* InterleaveSpecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InterleaveSpecTests.swift; sourceTree = "<group>"; };
+		84D1A0082FC0000100AA0001 /* interleave-cases.json */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.json; path = "interleave-cases.json"; sourceTree = "<group>"; };
 		844838342E054AD200784A36 /* NetworkRetryHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkRetryHandler.swift; sourceTree = "<group>"; };
 		84622ACF280AC1D70099AED2 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		84628062280DAE2900C83CDE /* Common.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Common.swift; sourceTree = "<group>"; };
@@ -257,6 +265,14 @@
 			name = "Recovered References";
 			sourceTree = "<group>";
 		};
+		84D1A0092FC0000100AA0001 /* Interleave */ = {
+			isa = PBXGroup;
+			children = (
+				84D1A0022FC0000100AA0001 /* Interleave.swift */,
+			);
+			path = Interleave;
+			sourceTree = "<group>";
+		};
 		8433161A2FA9479100D1C388 /* Plugins */ = {
 			isa = PBXGroup;
 			children = (
@@ -272,6 +288,7 @@
 		843363F427F845EB0072BFDC /* CommonMain */ = {
 			isa = PBXGroup;
 			children = (
+				84D1A0092FC0000100AA0001 /* Interleave */,
 				8433161A2FA9479100D1C388 /* Plugins */,
 				84FEA9EE2BC9911D00111EE2 /* StickyBucket */,
 				84095C83281812EA00ADDF19 /* LoggingManager */,
@@ -366,6 +383,7 @@
 			children = (
 				84391F2628016C85003309DC /* json.json */,
 				8433171328016C85003309DC /* local-cases.json */,
+				84D1A0082FC0000100AA0001 /* interleave-cases.json */,
 			);
 			path = Source;
 			sourceTree = "<group>";
@@ -386,6 +404,8 @@
 				84CB1C022FB2000100AA0002 /* MembershipOperatorTests.swift */,
 				84CB1C302FB2000100AA0030 /* SpecCoverageTests.swift */,
 				84CB1A022FB0000200AA0001 /* ContextualBanditTests.swift */,
+				84D1A0042FC0000100AA0001 /* InterleaveTests.swift */,
+				84D1A0062FC0000100AA0001 /* InterleaveSpecTests.swift */,
 				843317112FB0000200AA0001 /* ContextualBanditSpecTests.swift */,
 				84CB1B002FB1000100AA0001 /* OfflineSavedGroupsTests.swift */,
 				8433160F2FA3F3AE00D1C388 /* ConditionEvaluatorTests.swift */,
@@ -560,6 +580,7 @@
 			files = (
 				231FB2292910F78D0035546E /* json.json in Resources */,
 				843317122910F78D0035546E /* local-cases.json in Resources */,
+				84D1A0072FC0000100AA0001 /* interleave-cases.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -596,6 +617,8 @@
 				84CB1C032FB2000100AA0003 /* MembershipOperatorTests.swift in Sources */,
 				84CB1C312FB2000100AA0031 /* SpecCoverageTests.swift in Sources */,
 				84CB1A032FB0000200AA0001 /* ContextualBanditTests.swift in Sources */,
+				84D1A0032FC0000100AA0001 /* InterleaveTests.swift in Sources */,
+				84D1A0052FC0000100AA0001 /* InterleaveSpecTests.swift in Sources */,
 				843317102FB0000200AA0001 /* ContextualBanditSpecTests.swift in Sources */,
 				84CB1B012FB1000100AA0001 /* OfflineSavedGroupsTests.swift in Sources */,
 				843315FE2FA22A1B00D1C388 /* FeatureModelTests.swift in Sources */,
@@ -661,6 +684,7 @@
 				15147AEF2F7E746400FC9112 /* GrowthBookModel.swift in Sources */,
 				8433161B2FA9479100D1C388 /* GrowthBookPlugin.swift in Sources */,
 				8433162120FB123400D1C388 /* PluginRegistry.swift in Sources */,
+				84D1A0012FC0000100AA0001 /* Interleave.swift in Sources */,
 				84CB1C0F2FB2000100AA000F /* DedupeCache.swift in Sources */,
 				8433162320FB125400D1C388 /* SDKVersion.swift in Sources */,
 				84A1B2C3D4E5F6A7B8C9D0E1F2 /* ContextManager.swift in Sources */,
