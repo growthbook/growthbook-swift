@@ -282,6 +282,7 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(completions, 1)
     }
 
+    @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
     func testTheCompletionHandlerAndAsyncFormsDraftTheSameList() async throws {
         let sdk = preloaded(Self.payload())
         let callback = try draft(sdk, rankingId: "same")
@@ -293,6 +294,7 @@ class InterleaveTests: XCTestCase {
         XCTAssertTrue(async.inExperiment)
     }
 
+    @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
     func testAsyncCancelsTheSecondRankerWhenTheControlThrows() async {
         let sdk = preloaded(Self.payload())
         let cancelled = expectation(description: "second ranker cancelled")
@@ -315,6 +317,7 @@ class InterleaveTests: XCTestCase {
     }
 
     /// The README's example, so it keeps compiling: struct items with `getItemId`, an async ranker.
+    @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
     func testTheReadmeExample() async throws {
         struct Product { let id: String }
         let sdkInstance = preloaded(#"{"features":{"$interleave:search-ranking":{"defaultValue":{"interleave":true}}},"interleavings":{"search-ranking":{"trackingKey":"tk","hashAttribute":"id","seed":"s","variations":[{"key":"v1","config":{"algorithm":"v1"}},{"key":"v2","config":{"algorithm":"v2"}}]}}}"#)
