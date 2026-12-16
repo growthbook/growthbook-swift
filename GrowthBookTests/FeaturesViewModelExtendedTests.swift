@@ -226,6 +226,27 @@ class FeaturesViewModelExtendedTests: XCTestCase {
                        "only the newer round's success, no failure after it")
     }
 
+    /// A round whose retry is already out when a newer round starts: the retry's failure is the
+    /// last word on a round that had failed, and its timer has already fired, so nothing else
+    /// reports it. Dropping it silently left refreshHandler quiet through an outage for an app
+    /// that refreshes at just the wrong moments.
+    func testAFailedRetryOfAnAbandonedRoundIsReported() {
+        let capture = Capture()
+        let client = HeldPostClient()
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)
+        client.reply(0, with: httpError(503))   // the round fails; its retry goes out shortly
+        let retried = expectation(for: NSPredicate { _, _ in client.postCount == 2 }, evaluatedWith: nil)
+        wait(for: [retried], timeout: 10)
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // newer round, held
+        client.reply(1, with: httpError(503))   // the retry fails after it was superseded
+
+        XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1, "the abandoned round's failure went unreported")
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.first?.error?.code, .failedToFetchData)
+    }
+
     /// A newer round means the inputs changed, so a scheduled retry of the older round must not
     /// resend its stale payload.
     func testSupersededRemoteEvalRoundIsNotRetried() {
@@ -601,6 +622,24 @@ class FeaturesViewModelExtendedTests: XCTestCase {
 
 /// Fails remote-eval POSTs with the scripted errors in order, then answers with the mock's success
 /// response, or holds the reply forever when `holdAfterFailures` is set.
+/// Holds every POST until the test answers it, so a test can order replies against new rounds.
+private class HeldPostClient: MockNetworkClient {
+    private let lock = NSLock()
+    private var pending: [(success: (Data) -> Void, failure: (Error) -> Void)] = []
+    var postCount: Int { lock.lock(); defer { lock.unlock() }; return pending.count }
+
+    init() { super.init(successResponse: MockResponse().successResponse, error: nil as Error?) }
+
+    override func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+        lock.lock(); pending.append((successResult, errorResult)); lock.unlock()
+    }
+
+    func reply(_ index: Int, with error: Error) {
+        lock.lock(); let request = pending[index]; lock.unlock()
+        request.failure(error)
+    }
+}
+
 private class ScriptedPostClient: MockNetworkClient {
     private let lock = NSLock()
     private var failures: [Error]

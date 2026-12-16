@@ -302,7 +302,14 @@ class FeaturesViewModel {
                 guard self.claimRemoteEvalReply(request) else { return }
                 self.prepareFeaturesData(data: data)
             case .failure(let error):
-                guard self.isCurrentRemoteEval(request) else { return }
+                guard self.isCurrentRemoteEval(request) else {
+                    // A retry's reply, superseded while it was out: the round had failed before it
+                    // was abandoned, and its retry timer has already fired, so nothing else will
+                    // report it. A first attempt superseded before it failed stays silent, as a
+                    // dropped reply does.
+                    if attempt > 0 { self.reportAbandonedRemoteEval(request, error) }
+                    return
+                }
                 if attempt < self.maxRetryAttempts, Self.isRetryable(error) {
                     logger.info("GrowthBook: remote evaluation failed, retrying in \(Int(delay))s (attempt \(attempt + 1)/\(self.maxRetryAttempts))")
                     DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
