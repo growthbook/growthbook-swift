@@ -430,6 +430,61 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(apiHost: <GrowthBook/API_KEY>
     .initializer()
 ```
 
+### Changing the tracking callback at runtime
+
+The callback passed to the builder is usually enough, but the analytics sink often does not exist
+yet at that point — it appears after the tracking-consent prompt, after login, or after a
+third-party SDK finishes starting. In that case leave `trackingCallback` out of the builder and
+install the sink once it exists:
+
+```swift
+sdkInstance.setTrackingCallback { experiment, result in
+    analytics.track("Experiment Viewed", ["experimentId": experiment.key])
+}
+```
+
+While no callback is installed, exposures are held. `setTrackingCallback` delivers them to the new
+sink before it returns, each one once and in the order they happened, without waiting for a
+re-evaluation; later evaluations report to it directly. If two calls overlap, the newer one wins:
+it returns at once and the call already delivering hands the rest of the exposures to it.
+
+**Held exposures and privacy.** Nothing held is sent anywhere unless `setTrackingCallback` is
+called. A held exposure carries the user's hash attribute and value — usually the user id — and is
+kept in memory only, for the life of the SDK instance, up to 1000 distinct exposures (the oldest
+are dropped past that, with a warning logged). Only the current user's exposures are delivered:
+when the attributes change to another user — a logout, then a login on the same instance — the
+previous user's held exposures are dropped, since the new user's consent doesn't cover them.
+
+Exposures are held only when the builder is given no callback and no plugin: a plugin already
+receives every exposure, so an app that tracks only through plugins holds nothing, as in the JS
+SDK. That applies to any plugin, including one that ignores exposures, so an app that waits for
+consent and also registers a plugin gets no held exposures on `setTrackingCallback`.
+
+If the user declines tracking, call `discardHeldExposures()`. Exposures from later evaluations are
+held again until a sink is installed, so call it again if the user keeps declining. Discarding is
+final for the rest of the process: the discarded exposures already count as reported, so a sink
+installed later — the user grants consent after all — does not receive them, and re-evaluating the
+same experiments reports nothing new for them.
+
+```swift
+sdkInstance.discardHeldExposures()   // the user declined tracking
+```
+
+Limits worth knowing:
+
+- Only the convenience initialisers hold. `init(growthBookBuilderModel:)` never does, because its
+  model always carries a closure (see the note below).
+- Once a sink is installed there is no way back to holding. If the user revokes consent
+  mid-session, make the sink itself stop sending; `setTrackingCallback` does not accept `nil`.
+- `getGBContext().trackingClosure` returns the closure evaluation uses — while no sink is installed,
+  the one that holds. Calling it yourself adds to the held exposures; once a sink is installed, it
+  forwards to that sink, so a `Context` taken earlier does not keep holding.
+
+> **Note:** omit the callback rather than passing an empty one. The SDK cannot tell `{ _, _ in }`
+> from a no-op you meant, so it treats it as a sink: exposures reported to it are not held, and
+> the sink installed later never receives them. The same applies to `init(growthBookBuilderModel:)`,
+> whose model always carries a closure.
+
 ## Remote Evaluation
 
 This mode brings the security benefits of a backend SDK to the front end by evaluating feature flags exclusively on a private server. Using Remote Evaluation ensures that any sensitive information within targeting rules or unused feature variations are never seen by the client. Note that Remote Evaluation should not be used in a backend context.

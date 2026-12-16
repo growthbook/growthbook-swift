@@ -50,8 +50,8 @@ final class TrackingPluginFeaturesTests: XCTestCase {
                       experiment: nil, result: nil, ruleId: ruleId)
     }
 
-    /// Experiment keys are unique per test: `ExperimentHelper.shared` dedupes tracked exposures in
-    /// a process-wide set, so two tests sharing a key would silence each other.
+    /// Experiment keys are unique per test for readability. (They used to have to be: exposures
+    /// were deduped in a process-wide set, so two tests sharing a key silenced each other.)
     private func experiment(key: String) -> Experiment {
         Experiment(key: key, variations: [JSON(0), JSON(1)])
     }

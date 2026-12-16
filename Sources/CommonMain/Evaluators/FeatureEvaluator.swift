@@ -140,7 +140,7 @@ class FeatureEvaluator {
                             if let experiment = track.experiment, let result = track.result {
                                 let experimentIsActive = experiment.isActive ?? true
                                 let userInExperiment = result.inExperiment
-                                if experimentIsActive && userInExperiment && !ExperimentHelper.shared.isTracked(experiment, result) {
+                                if experimentIsActive && userInExperiment && !context.options.experimentHelper.isTracked(experiment, result) {
                                     context.options.trackingClosure(experiment, result)
                                     context.options.pluginRegistry.onExperimentViewed(experiment: experiment, result: result, attributes: context.userContext.attributes)
                                 }

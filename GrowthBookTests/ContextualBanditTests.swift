@@ -25,7 +25,7 @@ class ContextualBanditTests: XCTestCase {
             contextualBandits: contextualBandits
         )
         let userContext = UserContext(attributes: attributes, forcedVariations: forcedVariations)
-        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: isQaMode, trackingClosure: { _, _ in })
+        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: isQaMode, trackingClosure: { _, _ in }, experimentHelper: ExperimentHelper())
         return EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
     }
 
@@ -349,9 +349,8 @@ class ContextualBanditTests: XCTestCase {
 
     func testTrackingCallbackReceivesBanditEnrichedResult() {
         var tracked: [(Experiment, ExperimentResult)] = []
-        // `ExperimentHelper.shared` dedupes tracking per
-        // (hashAttribute, hashValue, experimentKey, variationId) for the lifetime of the process,
-        // so this test needs an experiment key and user id no other test in the suite uses.
+        // Each evaluation context below gets its own exposure history, so the key and user id
+        // need not be unique; they stay distinctive for readability.
         let rule: [String: Any] = [
             "id": "rule-1",
             "key": "bandit-tracking-experiment",
@@ -364,9 +363,9 @@ class ContextualBanditTests: XCTestCase {
             contextualBandits: twoLeafBandits()
         )
         let userContext = UserContext(attributes: JSON(["id": "bandit-tracking-user", "country": "CA"]))
-        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false) { experiment, result in
+        let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false, trackingClosure: { experiment, result in
             tracked.append((experiment, result))
-        }
+        }, experimentHelper: ExperimentHelper())
         let context = EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
 
         _ = evaluate("my-feature", in: context)

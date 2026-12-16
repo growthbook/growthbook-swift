@@ -22,6 +22,11 @@ protocol GrowthBookProtocol: AnyObject {
     private var networkDispatcher: NetworkProtocol = CoreNetworkClient()
     private var cachingManager: CachingLayer
     private var ttlSeconds: Int
+    /// Whether the caller handed us a sink. `GrowthBookModel.trackingClosure` cannot say: it holds
+    /// a no-op when none was given, which is indistinguishable from a no-op the caller meant.
+    /// The model-based initialisers assume one was supplied, since their model already carries a
+    /// closure and nothing in it records where that closure came from.
+    private var hasTrackingSink = true
 
     @nonobjc public init(
         growthBookBuilderModel: GrowthBookModel,
@@ -66,7 +71,7 @@ protocol GrowthBookProtocol: AnyObject {
         encryptionKey: String? = nil,
         attributes: [String: Any],
         features: Data? = nil,
-        trackingCallback: @escaping TrackingCallback,
+        trackingCallback: TrackingCallback? = nil,
         refreshHandler: CacheRefreshHandler? = nil,
         backgroundSync: Bool = false,
         remoteEval: Bool = false,
@@ -80,7 +85,7 @@ protocol GrowthBookProtocol: AnyObject {
                 encryptionKey: encryptionKey,
                 features: features,
                 attributes: JSON(attributes),
-                trackingClosure: trackingCallback,
+                trackingClosure: trackingCallback ?? { _, _ in },
                 backgroundSync: backgroundSync,
                 remoteEval: remoteEval,
                 apiRequestHeaders: apiRequestHeaders,
@@ -93,13 +98,14 @@ protocol GrowthBookProtocol: AnyObject {
             )
             self.cachingManager = CachingManager(apiKey: clientKey)
             self.ttlSeconds = ttlSeconds
+            self.hasTrackingSink = trackingCallback != nil
         }
 
 
     @objc public init(
         features: Data,
         attributes: [String: Any],
-        trackingCallback: @escaping TrackingCallback,
+        trackingCallback: TrackingCallback? = nil,
         refreshHandler: CacheRefreshHandler? = nil,
         backgroundSync: Bool,
         remoteEval: Bool = false,
@@ -110,7 +116,7 @@ protocol GrowthBookProtocol: AnyObject {
             growthBookBuilderModel = GrowthBookModel(
                 features: features,
                 attributes: JSON(attributes),
-                trackingClosure: trackingCallback,
+                trackingClosure: trackingCallback ?? { _, _ in },
                 backgroundSync: backgroundSync,
                 remoteEval: remoteEval,
                 apiRequestHeaders: apiRequestHeaders,
@@ -124,6 +130,7 @@ protocol GrowthBookProtocol: AnyObject {
             )
             self.cachingManager = CachingManager()
             self.ttlSeconds = ttlSeconds
+            self.hasTrackingSink = trackingCallback != nil
         }
 
 
@@ -132,7 +139,7 @@ protocol GrowthBookProtocol: AnyObject {
         clientKey: String,
         encryptionKey: String? = nil,
         attributes: JSON,
-        trackingCallback: @escaping TrackingCallback,
+        trackingCallback: TrackingCallback? = nil,
         refreshHandler: CacheRefreshHandler?,
         backgroundSync: Bool,
         remoteEval: Bool = false,
@@ -145,7 +152,7 @@ protocol GrowthBookProtocol: AnyObject {
             clientKey: clientKey,
             encryptionKey: encryptionKey,
             attributes: JSON(attributes),
-            trackingClosure: trackingCallback,
+            trackingClosure: trackingCallback ?? { _, _ in },
             backgroundSync: backgroundSync,
             remoteEval: remoteEval,
             apiRequestHeaders: apiRequestHeaders,
@@ -158,6 +165,7 @@ protocol GrowthBookProtocol: AnyObject {
         )
         self.cachingManager = CachingManager(apiKey: clientKey)
         self.ttlSeconds = ttlSeconds
+        self.hasTrackingSink = trackingCallback != nil
     }
 
     /// Set Refresh Handler - Will be called when cache is refreshed
@@ -302,6 +310,11 @@ protocol GrowthBookProtocol: AnyObject {
             stableSession: growthBookBuilderModel.stableSession,
             remoteEval: growthBookBuilderModel.remoteEval,
             trackingClosure: growthBookBuilderModel.trackingClosure,
+            // A plugin receives every exposure through `onExperimentViewed`, so an app that tracks
+            // only through plugins has its sink and must not hold — the JS SDK doesn't either: its
+            // tracking plugins install `eventLogger` or `trackingCallback`, and either one counts
+            // there. Plugins are registered only on the builder, so this is fixed for the instance.
+            hasTrackingSink: hasTrackingSink || !growthBookBuilderModel.plugins.isEmpty,
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
         )
@@ -603,6 +616,9 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func close() {
         let registry = withLock { contextManager.getGlobalConfig().pluginRegistry }
         registry.close()
+        // The exposure history is deliberately kept. close() shuts the plugins only: evaluations
+        // and the tracking callback carry on, and clearing the history would re-send the app's
+        // callback every exposure this instance has already seen. It is released with the instance.
     }
 
     deinit {
@@ -774,6 +790,9 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Get Context - Holding the complete data regarding cached features & attributes etc.
     /// Note: This method is kept for backward compatibility but returns a Context created from ContextManager
+    ///
+    /// `trackingClosure` is the sink evaluation actually uses. While no sink is installed that is
+    /// the closure that holds exposures for `setTrackingCallback`, so calling it adds to them.
     @objc public func getGBContext() -> Context {
         withLock {
             let globalConfig = contextManager.getGlobalConfig()
@@ -790,7 +809,7 @@ protocol GrowthBookProtocol: AnyObject {
                 stickyBucketIdentifierAttributes: evalData.stickyBucketIdentifierAttributes,
                 stickyBucketService: globalConfig.stickyBucketService,
                 isQaMode: globalConfig.isQaMode,
-                trackingClosure: globalConfig.trackingClosure,
+                trackingClosure: contextManager.effectiveTrackingClosure,
                 features: evalData.features,
                 backgroundSync: globalConfig.backgroundSync,
                 remoteEval: globalConfig.remoteEval,
@@ -1224,8 +1243,61 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
+    /// Replaces the tracking callback after the SDK has been built.
+    ///
+    /// The callback given to the builder is normally enough, but on Apple platforms the analytics
+    /// sink often does not exist yet at that point — it appears after the tracking-consent prompt,
+    /// after login, or after a third-party SDK finishes starting. Without this, the only way to
+    /// bridge that gap is a closure over a mutable holder, which every caller has to build.
+    ///
+    /// Exposures held while no sink was installed are delivered to this one before it returns —
+    /// unless another call is delivering already, in which case this returns at once and that call
+    /// delivers the rest to this sink and installs it. The newest call wins. Exposures are held
+    /// only when the builder was given no callback and no plugin: an empty closure counts as a
+    /// sink, so leave the callback out until the real one exists.
+    ///
+    /// Nothing held is ever sent anywhere unless this is called. Held exposures carry the user's
+    /// hash attribute and value — usually the user id — and live in memory only, for the life of
+    /// the SDK instance, up to 1000 distinct exposures (the oldest are dropped past that). Only the
+    /// current user's are delivered: a change of user drops the previous one's. If the user
+    /// declines tracking, call `discardHeldExposures()`.
+    /// - Parameter trackingCallback: the sink experiment exposures are reported to.
+    @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
+        // Held exposures are delivered after the lock is released: the app's sink may hop to
+        // another thread that is itself waiting on the SDK — a `DispatchQueue.main.sync` while the
+        // main thread evaluates — and holding the lock across the delivery would deadlock it. The
+        // sink is installed only once the buffer is drained, so exposures evaluated meanwhile are
+        // held behind the ones being delivered and go out in order, never concurrently with them.
+        // They are taken one at a time, so a user change or a discard during a delivery still
+        // reaches the rest.
+        //
+        // One call delivers at a time. A call made while another is delivering — consent and login
+        // completing on different threads, or the sink itself calling this — returns at once and
+        // hands its sink to the one delivering, which uses it from the next exposure on and installs
+        // it. Without that, the earlier call finished last and installed its own sink over the
+        // newer one, and the two sinks were called concurrently meanwhile.
+        guard withLock({ contextManager.requestTrackingClosure(trackingCallback) }) else { return }
+        while let next = withLock({ contextManager.nextHeldExposure() }) {
+            next.sink(next.experiment, next.result)
+        }
+    }
+
+    /// Drops the exposures held while no tracking sink was installed, without delivering them.
+    ///
+    /// Call it when the user declines tracking: otherwise the held exposures — which carry the
+    /// user's hash attribute and value, usually the user id — stay in memory for the life of the
+    /// SDK instance. Later exposures are still held until a sink is installed, so call it again if
+    /// the user keeps declining. Does nothing once a sink is installed, since nothing is held then.
+    ///
+    /// Discarded exposures are gone for the rest of the process: they already count as reported,
+    /// so a sink installed later — the user grants consent after all — does not get them, and
+    /// re-evaluating the same experiments reports nothing new.
+    @objc public func discardHeldExposures() {
+        withLock { contextManager.discardDeferredExposures() }
+    }
+
     /// Sets custom attribute values that override the default ones
-    /// - Parameter overrides: Ant
+    /// - Parameter overrides: Any
     @objc public func setAttributeOverrides(overrides: Any) {
         withLock {
             self.attributeOverrides = JSON(overrides)
