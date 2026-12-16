@@ -35,6 +35,12 @@ import Foundation
   private var evalData: EvaluationData
   private var cachedEvalContext: EvalContext?
 
+  /// Exposures already reported by this SDK instance. Owned here rather than by `GlobalConfig`:
+  /// it is mutable runtime state, and a `GlobalConfig` can be built publicly and handed to two
+  /// managers, which would share it again. One per manager, so one per SDK instance, and it
+  /// outlives every evaluation context the manager builds.
+  let experimentHelper = ExperimentHelper()
+
   /// Initializes a new ContextManager with global configuration and evaluation data.
   ///
   /// - Parameters:
@@ -43,6 +49,16 @@ import Foundation
   init(globalConfig: GlobalConfig, evalData: EvaluationData) {
     self.globalConfig = globalConfig
     self.evalData = evalData
+  }
+
+  /// Where feature-triggered experiment results are reported. Installed by the SDK, which owns the
+  /// `subscribe` listeners; held here because the evaluators are stateless and reach the SDK only
+  /// through the context.
+  private var experimentRunSink: ((Experiment, ExperimentResult) -> Void)?
+
+  func setExperimentRunSink(_ sink: @escaping (Experiment, ExperimentResult) -> Void) {
+    experimentRunSink = sink
+    invalidateCache()
   }
 
   /// Creates a new `EvalContext` from the current configuration and data.
@@ -192,7 +208,11 @@ import Foundation
       isQaMode: globalConfig.isQaMode,
       url: evalData.url,
       trackingClosure: globalConfig.trackingClosure,
-      pluginRegistry: globalConfig.pluginRegistry
+      pluginRegistry: globalConfig.pluginRegistry,
+      experimentHelper: experimentHelper,
+      experimentRunCallback: { [weak self] experiment, result in
+        self?.experimentRunSink?(experiment, result)
+      }
     )
     
     // GlobalContext is created from evalData.features, evalData.savedGroups and

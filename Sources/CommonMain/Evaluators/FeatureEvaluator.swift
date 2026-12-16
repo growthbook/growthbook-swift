@@ -140,7 +140,7 @@ class FeatureEvaluator {
                             if let experiment = track.experiment, let result = track.result {
                                 let experimentIsActive = experiment.isActive ?? true
                                 let userInExperiment = result.inExperiment
-                                if experimentIsActive && userInExperiment && !ExperimentHelper.shared.isTracked(experiment, result) {
+                                if experimentIsActive && userInExperiment && !context.options.experimentHelper.isTracked(experiment, result) {
                                     context.options.trackingClosure(experiment, result)
                                     context.options.pluginRegistry.onExperimentViewed(experiment: experiment, result: result, attributes: context.userContext.attributes)
                                 }
@@ -191,6 +191,11 @@ class FeatureEvaluator {
 
                     // Run the experiment.
                     let result = ExperimentEvaluator().evaluateExperiment(context: context, experiment: exp, featureId: featureKey)
+
+                    // Report it to `subscribe` listeners. Experiments usually reach users through
+                    // feature rules rather than a direct `run`, so without this a subscriber sees
+                    // almost nothing. The sink itself decides what is worth reporting.
+                    context.options.experimentRunCallback(exp, result)
 
                     // The bandit is attached before evaluation; keep it only when the user was
                     // actually hash-bucketed in, not force-assigned or filtered out. This keeps the

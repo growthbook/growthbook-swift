@@ -36,6 +36,18 @@ import Foundation
     public var stickyBucketIdentifierAttributes: [String]?
     /// Registry that dispatches events to all registered plugins.
     public let pluginRegistry: PluginRegistry
+    /// The SDK instance's exposure history, gating both the tracking closure and the registry.
+    /// Passed in by reference so it survives the context being rebuilt on every attribute change.
+    /// Required, with no default: a fresh one per context re-reports every exposure on every
+    /// evaluation, so each construction site has to say whose history it is.
+    let experimentHelper: ExperimentHelper
+    /// Notifies `subscribe` listeners about an experiment a feature rule ran.
+    ///
+    /// Evaluators are stateless and know nothing about the SDK, so this travels with the context
+    /// the same way `trackingClosure` and `pluginRegistry` do. Internal: it is the SDK's own
+    /// plumbing, not an option, and an app that set it would bypass the change filter and the
+    /// replay record.
+    let experimentRunCallback: (Experiment, ExperimentResult) -> Void
 
     public var url: String?
 
@@ -46,7 +58,9 @@ import Foundation
          isQaMode: Bool,
          url: String? = nil,
          trackingClosure: @escaping (Experiment, ExperimentResult) -> Void,
-         pluginRegistry: PluginRegistry = .empty) {
+         pluginRegistry: PluginRegistry = .empty,
+         experimentHelper: ExperimentHelper,
+         experimentRunCallback: @escaping (Experiment, ExperimentResult) -> Void = { _, _ in }) {
         self.isEnabled = isEnabled
         self.stickyBucketAssignmentDocs = stickyBucketAssignmentDocs
         self.stickyBucketIdentifierAttributes = stickyBucketIdentifierAttributes
@@ -54,6 +68,8 @@ import Foundation
         self.isQaMode = isQaMode
         self.trackingClosure = trackingClosure
         self.pluginRegistry = pluginRegistry
+        self.experimentHelper = experimentHelper
+        self.experimentRunCallback = experimentRunCallback
         self.url = url
     }
 }

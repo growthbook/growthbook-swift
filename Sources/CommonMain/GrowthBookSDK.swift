@@ -518,6 +518,25 @@ protocol GrowthBookProtocol: AnyObject {
 @objc public class GrowthBookSDK: NSObject, FeaturesFlowDelegate {
     var refreshHandler: CacheRefreshHandler?
     private var subscriptions: [ExperimentRunCallback] = []
+    /// Bumped by `clearSubscriptions()`, so a notification queued before it — which holds its own
+    /// copy of the subscriber list — is dropped rather than delivered to a cleared subscriber.
+    private var subscriptionEpoch = 0
+    /// The latest assignment seen per experiment key: what to compare against, and what to hand a
+    /// subscriber that arrives after the fact.
+    ///
+    /// A feature rule is evaluated on every `getFeatureValue` call, so reporting each evaluation
+    /// would turn one assignment into a stream of identical notifications. The JS SDK draws the
+    /// same line: it notifies when the key is new, or when participation or the variation differs
+    /// from the last one seen.
+    ///
+    /// The whole result is kept, not just the two fields the comparison needs, so a late
+    /// subscriber can be given the assignment that is already in force. That is the same shape as
+    /// the JS SDK's `_assigned`, which stores `{ experiment, result }`, and it costs nothing in
+    /// cardinality: one entry per experiment key either way.
+    private var lastAssignments: [String: (experiment: Experiment, result: ExperimentResult)] = [:]
+    /// Feature-triggered results collected during the evaluation in progress, delivered once it
+    /// has returned. See `deliverFeatureTriggeredExperiments`.
+    private var pendingFeatureExperiments: [(experiment: Experiment, result: ExperimentResult)] = []
     private var networkDispatcher: NetworkProtocol
     private var contextManager: ContextManager
     private var featureVM: FeaturesViewModel!
@@ -531,6 +550,11 @@ protocol GrowthBookProtocol: AnyObject {
     var cachingManager: CachingLayer
 
     private let lock = NSRecursiveLock()
+    /// How many `withLock` frames the thread holding `lock` is inside. Guarded by `lock`.
+    private var lockDepth = 0
+    /// Subscriber notifications queued while the lock was held, run by the outermost `withLock`
+    /// once it has released the lock. Guarded by `lock`.
+    private var subscriberOutbox: [() -> Void] = []
     /// True once the session's initial features have been applied.
     /// Set once and never reset — used as the stableSession latch.
     private var sessionEstablished: Bool = false
@@ -603,6 +627,9 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func close() {
         let registry = withLock { contextManager.getGlobalConfig().pluginRegistry }
         registry.close()
+        // The exposure history is deliberately kept. close() shuts the plugins only: evaluations
+        // and the tracking callback carry on, and clearing the history would re-send the app's
+        // callback every exposure this instance has already seen. It is released with the instance.
     }
 
     deinit {
@@ -627,6 +654,14 @@ protocol GrowthBookProtocol: AnyObject {
         self.cachingManager = cachingManager
         self.ttlSeconds = ttlSeconds
         super.init()
+
+        // Installed here rather than on the first `subscribe`: the sink is also what records the
+        // assignments a late subscriber is caught up from, so anything evaluated before the first
+        // subscriber would otherwise go unrecorded. The cost without subscribers is one dictionary
+        // write per experiment evaluation.
+        contextManager.setExperimentRunSink { [weak self] experiment, result in
+            self?.collectFeatureTriggeredExperiment(experiment, result)
+        }
 
         // Saved groups and bandits lock with the features they arrived with: only when the
         // features were preloaded. A payload whose features didn't load leaves all three to the
@@ -747,10 +782,32 @@ protocol GrowthBookProtocol: AnyObject {
         withLock(body)
     }
 
+    /// Runs `body` under the SDK lock. Subscriber notifications queued meanwhile (see
+    /// `notifySubscribers`) run after the outermost call has released the lock, on the same thread.
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
-        defer { lock.unlock() }
+        lockDepth += 1
+        defer {
+            lockDepth -= 1
+            var deliveries: [() -> Void] = []
+            if lockDepth == 0 {
+                deliveries = subscriberOutbox
+                subscriberOutbox = []
+            }
+            lock.unlock()
+            deliveries.forEach { $0() }
+        }
         return try body()
+    }
+
+    /// Queues `notification` to run once the SDK lock is released. Must be called under the lock.
+    ///
+    /// Subscribers used to be called while it was held. Since feature reads started reporting to
+    /// them, that happens on any `getFeatureValue` / `isOn` that changes an assignment, and a
+    /// subscriber doing `DispatchQueue.main.sync` from a background evaluation while the main thread
+    /// waited in `getFeatureValue` deadlocked.
+    private func notifySubscribers(_ notification: @escaping () -> Void) {
+        subscriberOutbox.append(notification)
     }
 
     /// Manually Refresh Cache
@@ -811,17 +868,187 @@ protocol GrowthBookProtocol: AnyObject {
         withLock { contextManager.getEvaluationData().features }
     }
 
-    /// Subscribe to all experiment execution events.
-    /// - Parameter result: ExperimentRunCallback
+    /// Called by the evaluator while a feature is still being evaluated, so it only collects.
+    ///
+    /// Notifying from here called subscribers mid-evaluation, with the feature still on the
+    /// evaluation stack: a subscriber that read the same feature — the natural reaction to its
+    /// assignment changing — was taken for a cyclic prerequisite and got the default.
+    private func collectFeatureTriggeredExperiment(_ experiment: Experiment, _ result: ExperimentResult) {
+        withLock { pendingFeatureExperiments.append((experiment, result)) }
+    }
+
+    /// Delivers what the evaluation that just returned collected, the way `run(experiment:)` notifies
+    /// after its own evaluation. The list is taken before anyone is called, so a subscriber that
+    /// evaluates in turn delivers only what its own evaluation collected.
+    private func deliverFeatureTriggeredExperiments() {
+        guard !pendingFeatureExperiments.isEmpty else { return }
+        let pending = pendingFeatureExperiments
+        pendingFeatureExperiments = []
+        pending.forEach { reportFeatureTriggeredExperiment($0.experiment, $0.result) }
+    }
+
+    /// Reports an experiment a feature rule ran, when its assignment differs from the last one.
+    ///
+    /// The record is updated on every evaluation, not only on the ones that are reported: it is
+    /// what a late subscriber is caught up from, so it has to hold the current result rather than
+    /// the last one that happened to be a change. The JS SDK writes `_assigned` the same way,
+    /// before deciding whether to fire.
+    private func reportFeatureTriggeredExperiment(_ experiment: Experiment, _ result: ExperimentResult) {
+        withLock {
+            let previous = lastAssignments[experiment.key]?.result
+            lastAssignments[experiment.key] = (experiment, result)
+
+            let changed = previous.map { !Self.isSameAssignment($0, result) } ?? true
+            guard changed, !subscriptions.isEmpty else { return }
+
+            let subscribers = subscriptions
+            let epoch = subscriptionEpoch
+            notifySubscribers { [weak self] in
+                // Delivered after the lock is released, so deliveries from two threads can arrive
+                // in either order. One that is no longer the current assignment by now has been
+                // superseded, and the newer one is delivered too — handing this one over afterwards
+                // would leave the subscriber on an assignment the user no longer has.
+                self?.deliver(experiment, result, to: subscribers, epoch: epoch, onlyWhileCurrent: true)
+            }
+        }
+    }
+
+    /// Calls `subscribers` in turn, checking before each call that the notification still applies:
+    /// no `clearSubscriptions()` since it was queued and, with `onlyWhileCurrent`, the result is
+    /// still the recorded assignment and was made for the current user. `setAttributes` leaves the
+    /// record alone, so a callback that switches the user would otherwise leave the rest of the
+    /// list — or the rest of a replay — to be handed the previous user's assignment.
+    ///
+    /// Checked per subscriber rather than once for the list: a callback can re-enter the SDK, and
+    /// the nested `withLock` delivers what that changed straight away. Subscriber 1 reading a
+    /// feature that moves the assignment from v1 to v2 hands v2 to everyone, and calling subscriber
+    /// 2 with v1 after that would leave it on v1 — change-only reporting never corrects it. The
+    /// same goes for subscriber 1 calling `clearSubscriptions()`: nobody after it is called.
+    ///
+    /// That closes the re-entrant case, which is deterministic. Between two threads a window is
+    /// left: another thread can record and deliver a newer assignment after the check and before
+    /// the call. Closing it means calling subscribers under a lock, which brings back the
+    /// `DispatchQueue.main.sync` deadlock that moved them out of the SDK lock.
+    ///
+    /// Direct runs pass `onlyWhileCurrent: false`: they are not recorded, and each call is reported
+    /// as an event of its own rather than as the user's current assignment, so only a clear stops
+    /// them.
+    private func deliver(_ experiment: Experiment, _ result: ExperimentResult,
+                         to subscribers: [ExperimentRunCallback], epoch: Int, onlyWhileCurrent: Bool) {
+        for subscriber in subscribers {
+            let applies = withLock {
+                subscriptionEpoch == epoch
+                    && (!onlyWhileCurrent
+                        || (lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, result) } == true
+                            && isCurrentUsers(result)))
+            }
+            guard applies else { return }
+            subscriber(experiment, result)
+        }
+    }
+
+    /// Whether two results are the same assignment for subscribers: the same participation and
+    /// variation for the same user. A different hash value is a different user, so the assignment
+    /// is new to them even when the variation matches; the JS SDK compares participation and
+    /// variation only. Results are compared by value — every evaluation builds a new object.
+    private static func isSameAssignment(_ a: ExperimentResult, _ b: ExperimentResult) -> Bool {
+        a.inExperiment == b.inExperiment && a.variationId == b.variationId && a.valueHash == b.valueHash
+    }
+
+    /// Subscribes to experiment assignments, and hands over the ones already in force.
+    ///
+    /// Without that catch-up a subscriber only ever hears about *changes* that happen after it
+    /// arrives, and an assignment made before it subscribed is unreachable: the reporting path
+    /// stays silent precisely because nothing changed. On Apple platforms a late subscriber is the
+    /// normal case — the screen that cares about a flag is built well after the first evaluation.
+    ///
+    /// The JS SDK has the same gap and answers it with `getAllResults()`, which this SDK does not
+    /// have. Replaying here answers the same question without adding an API whose result is stale
+    /// the moment it is returned.
+    ///
+    /// The catch-up runs before `subscribe` returns, on the calling thread, after the SDK lock is
+    /// released — so an object that subscribes from its own initialiser is called back before that
+    /// initialiser finishes. It covers assignments made by feature rules for the current user, for
+    /// features still in the payload.
+    ///
+    /// Feature rules report only changes; `run(experiment:)` notifies on every call, as it did
+    /// before feature rules reported at all, and is neither recorded nor replayed. That is a
+    /// deliberate departure from the JS SDK, where `run()` goes through the same record and change
+    /// filter: it keeps existing subscribers that count direct runs working.
+    ///
+    /// A change is judged against the last assignment recorded, not the last one delivered. So an
+    /// assignment that flips and flips back before the queued deliveries run (v1 → v2 → v1, from
+    /// two threads or from a subscriber's own callback) drops v2 and reports v1 again. A subscriber
+    /// that counts or logs should tolerate the repeat.
     @objc public func subscribe(_ result: @escaping ExperimentRunCallback) {
         withLock {
             self.subscriptions.append(result)
+
+            // Only the new subscriber is caught up; the others have already heard these.
+            // Sorted so the order is the same on every run rather than the dictionary's.
+            let replay = self.assignmentsInForce()
+            let epoch = self.subscriptionEpoch
+            notifySubscribers { [weak self] in
+                guard let self else { return }
+                for (experiment, assignment) in replay {
+                    // A subscriber that reads a feature from its callback can change an assignment
+                    // further down this list, and it hears the new one as it happens. Handing it
+                    // the snapshot's older one afterwards would report a stale assignment. One that
+                    // calls `clearSubscriptions()` hears nothing more.
+                    self.deliver(experiment, assignment, to: [result], epoch: epoch, onlyWhileCurrent: true)
+                }
+            }
         }
+    }
+
+    /// The recorded assignments that still apply, sorted by experiment key. An assignment belongs
+    /// to the user it was made for — after `setAttributes` switches user, the previous user's would
+    /// otherwise be replayed — and to a feature still in the payload. Entries that no longer apply
+    /// are dropped. Must be called under the lock.
+    ///
+    /// Also dropped: an experiment whose rule is gone from its feature (a rule counts whether its
+    /// variations are under `variations` or, for a contextual bandit, `contextualVariations` — the
+    /// evaluator reads either), and one whose feature is now
+    /// forced (`setForcedFeatures`), since neither can be the user's assignment any more. Not
+    /// detected without re-evaluating: a rule whose condition stopped matching after an unrelated
+    /// attribute changed, or changed weights — the next read of the feature reports the change.
+    private func assignmentsInForce() -> [(Experiment, ExperimentResult)] {
+        let evalData = contextManager.getEvaluationData()
+        let features = evalData.features
+        let forced = evalData.forcedFeatureValues?.dictionaryValue ?? [:]
+        var inForce: [(Experiment, ExperimentResult)] = []
+        for key in lastAssignments.keys.sorted() {
+            guard let (experiment, result) = lastAssignments[key] else { continue }
+            if let featureId = result.featureId {
+                guard let feature = features[featureId],
+                      feature.rules?.contains(where: { ($0.contextualVariations ?? $0.variations) != nil && ($0.key ?? featureId) == key }) == true else {
+                    lastAssignments[key] = nil   // the feature, or its experiment rule, left the payload
+                    continue
+                }
+                guard forced[featureId] == nil else { continue }   // overridden for now, not forgotten
+            }
+            guard isCurrentUsers(result) else { continue }   // another user's
+            inForce.append((experiment, result))
+        }
+        return inForce
+    }
+
+    /// Whether `result` was made for the user the attributes describe now: its hash attribute
+    /// still has the value it was bucketed on. Must be called under the lock.
+    private func isCurrentUsers(_ result: ExperimentResult) -> Bool {
+        // The attributes the evaluation context is built from, read without building one: this
+        // runs before every subscriber call, and the context is rebuilt after each evaluation.
+        let attributes = contextManager.getEvaluationData().evaluationAttributes
+        return (Utils.hashableValue(attributes[result.hashAttribute ?? "id"]) ?? "") == (result.valueHash ?? "")
     }
 
     /// Remove all experiment callback functions.
     @objc public func clearSubscriptions() {
-        withLock {self.subscriptions.removeAll()}
+        withLock {
+            self.subscriptions.removeAll()
+            // Notifications already queued carry their own copy of the list; this stops them too.
+            self.subscriptionEpoch += 1
+        }
     }
 
     /// Get the value of the feature with a fallback
@@ -1114,6 +1341,7 @@ protocol GrowthBookProtocol: AnyObject {
         let result = FeatureEvaluator(context: context, featureKey: id).evaluateFeature()
         contextManager.syncFromEvaluation(context)
         contextManager.getGlobalConfig().pluginRegistry.onFeatureEvaluated(featureKey: id, result: result, attributes: context.userContext.attributes)
+        deliverFeatureTriggeredExperiments()
         return result
     }
 
@@ -1151,7 +1379,11 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func run(experiment: Experiment) -> ExperimentResult {
         withLock {
             let result = _runExperiment(experiment: experiment)
-            self.subscriptions.forEach { $0(experiment, result) }
+            let subscribers = self.subscriptions
+            let epoch = self.subscriptionEpoch
+            notifySubscribers { [weak self] in
+                self?.deliver(experiment, result, to: subscribers, epoch: epoch, onlyWhileCurrent: false)
+            }
             return result
         }
     }
@@ -1161,6 +1393,8 @@ protocol GrowthBookProtocol: AnyObject {
         let context = contextManager.getEvalContext()
         let result = ExperimentEvaluator().evaluateExperiment(context: context, experiment: experiment)
         contextManager.syncFromEvaluation(context)
+        // A parent condition evaluates its feature, which can run an experiment of its own.
+        deliverFeatureTriggeredExperiments()
         return result
     }
 

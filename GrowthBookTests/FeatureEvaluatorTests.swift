@@ -19,7 +19,8 @@ class FeatureEvaluatorTests: XCTestCase {
             isEnabled: true,
             stickyBucketService: stickyBucketService,
             isQaMode: false,
-            trackingClosure: trackingClosure
+            trackingClosure: trackingClosure,
+            experimentHelper: ExperimentHelper()
         )
         return EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
     }

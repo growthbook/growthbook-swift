@@ -20,7 +20,8 @@ class ExperimentEvaluatorTests: XCTestCase {
             isEnabled: isEnabled,
             stickyBucketService: stickyBucketService,
             isQaMode: isQaMode,
-            trackingClosure: { _, _ in }
+            trackingClosure: { _, _ in },
+            experimentHelper: ExperimentHelper()
         )
         options.url = url
         return EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
@@ -204,12 +205,12 @@ class ExperimentEvaluatorTests: XCTestCase {
     func testTrackingCallbackFiredWhenInExperiment() {
         var tracked = false
         let globalContext = GlobalContext()
-        // Use unique userId so ExperimentHelper shared cache doesn't suppress the callback
+        // Unique per run for readability; the exposure history is per context now, not shared
         let uniqueId = "tracking-test-\(UUID().uuidString)"
         let userContext = UserContext(attributes: JSON(["id": uniqueId]))
         let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false, trackingClosure: { _, _ in
             tracked = true
-        })
+        }, experimentHelper: ExperimentHelper())
         let context = EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
 
         let exp = Experiment(key: "tracking-test-exp-\(uniqueId)", variations: [JSON("a"), JSON("b")], coverage: 1.0)
@@ -223,7 +224,7 @@ class ExperimentEvaluatorTests: XCTestCase {
         let userContext = UserContext(attributes: JSON(["id": "user-1"]))
         let options = ClientOptions(isEnabled: true, stickyBucketService: nil, isQaMode: false, trackingClosure: { _, _ in
             tracked = true
-        })
+        }, experimentHelper: ExperimentHelper())
         let context = EvalContext(globalContext: globalContext, userContext: userContext, stackContext: StackContext(), options: options)
 
         let exp = twoVariationExp(coverage: 0.0)
