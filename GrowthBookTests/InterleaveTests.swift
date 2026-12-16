@@ -166,6 +166,27 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(try draft(sdk).trackingProps["experiment_id"], "first", "not cleared mid-session either")
     }
 
+    /// Features cached by an SDK from before interleaving have no interleavings file. Under
+    /// stableSession they came from a payload with none, so the session's interleavings lock as
+    /// none rather than taking the next payload's beside the locked flags.
+    func testStableSessionLocksNoInterleavingsWithFeaturesCachedWithoutThem() throws {
+        let clientKey = "interleave-stable-session-upgrade"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        manager.saveContent(fileName: Constants.featureCache, content: Data("{\(Self.flag)}".utf8))
+        XCTAssertNil(manager.getContent(fileName: Constants.interleavingsCache))
+
+        let client = MockNetworkClient(successResponse: Self.payload(), error: nil)
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: client, stableSession: true)
+        refresh(sdk, client: client, with: Self.payload())
+
+        XCTAssertTrue(sdk.getInterleaveRankers().isEmpty)
+        XCTAssertEqual(try draft(sdk).reason, .noExperiment)
+        XCTAssertEqual(manager.getContent(fileName: Constants.interleavingsCache).map { !$0.isEmpty }, true,
+                       "the fetched ones are cached for the next session")
+    }
+
     func testWithoutStableSessionANewPayloadReplacesTheDefinitions() {
         let clientKey = "interleave-replaced"
         let manager = CachingManager(apiKey: clientKey)
@@ -348,6 +369,10 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(defaultInterleaveItemId(["id": 7] as [String: Any]), "7")
         XCTAssertEqual(defaultInterleaveItemId(["name": "x"] as [String: Any]), "")
         XCTAssertEqual(defaultInterleaveItemId(JSON(["id": "j1"])), "j1")
+        // A boolean id field is JS String(id), whichever container carries it
+        XCTAssertEqual(defaultInterleaveItemId(JSON(["id": true])), "true")
+        XCTAssertEqual(defaultInterleaveItemId(["id": true] as [String: Any]), "true")
+        XCTAssertEqual(defaultInterleaveItemId(["id": false] as [String: Any]), "false")
         XCTAssertEqual(defaultInterleaveItemId(JSON(3)), "3")
         struct Product { let id: String }
         XCTAssertEqual(defaultInterleaveItemId(Product(id: "p")), "", "a struct needs getItemId")
@@ -360,6 +385,8 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(defaultInterleaveItemId(["id": NSNumber(value: 1)] as [String: Any]), "1")
         let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data("[true, 1, 0]".utf8)) as? [Any])
         XCTAssertEqual(parsed.map { defaultInterleaveItemId($0) }, ["", "1", "0"])
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(#"{"id": true}"#.utf8)))
+        XCTAssertEqual(defaultInterleaveItemId(object), "true", "a CFBoolean id field is JS String(id)")
     }
 
     /// Integer ids past 2^53 keep every digit, so two products never share an id.

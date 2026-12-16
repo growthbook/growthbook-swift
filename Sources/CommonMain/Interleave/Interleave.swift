@@ -323,6 +323,12 @@ func defaultInterleaveItemId(_ item: Any) -> String {
 /// else as JS `String(id)`.
 private func defaultIdField(_ id: Any) -> String {
     if id is NSNull { return "" }
+    // A boolean id is JS `String(id)`, as `idField` reads one from a JSON object. Checked before the
+    // number case, which would read a Swift Bool or a CFBoolean as no id
+    if type(of: id) == Bool.self, let flag = id as? Bool { return flag ? "true" : "false" }
+    if let number = id as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+        return number.boolValue ? "true" : "false"
+    }
     if id is String || id is NSNumber || id is any BinaryInteger {
         return defaultInterleaveItemId(id)
     }

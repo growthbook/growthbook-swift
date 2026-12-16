@@ -186,6 +186,11 @@ class FeaturesViewModel {
                       interleavings.type == .dictionary {
                 delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false)
             }
+        } else if occurredError == nil {
+            // Features cached without an interleavings file, as an SDK from before interleaving
+            // left them, came from a payload with none: report that, so stableSession locks the
+            // session's interleavings with these features rather than taking the next payload's.
+            delegate?.interleavingsCleared(isRemote: false)
         }
         return occurredError
     }
