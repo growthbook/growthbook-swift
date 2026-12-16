@@ -128,6 +128,63 @@ class SubscribeFeatureExperimentsTests: XCTestCase {
         XCTAssertEqual(received, 0)
     }
 
+    /// A replay callback that switches the user stops the rest of the replay: `setAttributes`
+    /// leaves the record alone, so the remaining entries — the previous user's — still passed the
+    /// "still recorded" check.
+    func testAUserChangeDuringTheReplayStopsTheRest() throws {
+        let sdk = makeSDK(experimentKey: "unused-\(UUID().uuidString)")
+        try setFeatures(sdk, "{\(experimentFeature("f1", "switch-1-\(UUID().uuidString)")),"
+                           + "\(experimentFeature("f2", "switch-2-\(UUID().uuidString)"))}")
+        evaluate(sdk, "f1")
+        evaluate(sdk, "f2")
+
+        var received = 0
+        sdk.subscribe { _, _ in
+            received += 1
+            sdk.setAttributes(attributes: ["id": "user-2"])   // logout, then the next user logs in
+        }
+
+        XCTAssertEqual(received, 1, "user-1's second assignment was replayed after the switch to user-2")
+        sdk.clearSubscriptions()   // the subscriber holds the SDK
+    }
+
+    /// The same for a live report: subscriber 1 switching the user means subscriber 2 is not
+    /// handed the previous user's assignment.
+    func testAUserChangeInOneSubscriberStopsTheReportToTheNext() {
+        let sdk = makeSDK(experimentKey: "switch-live-\(UUID().uuidString)")
+        var second = 0
+        sdk.subscribe { _, _ in sdk.setAttributes(attributes: ["id": "user-2"]) }
+        sdk.subscribe { _, _ in second += 1 }
+
+        evaluate(sdk)
+
+        XCTAssertEqual(second, 0, "user-1's assignment reached the next subscriber after the switch")
+        sdk.clearSubscriptions()
+    }
+
+    /// A contextual bandit rule carries its variations under `contextualVariations`. The replay
+    /// took such a rule for one that had left the feature: it dropped the record, so a late
+    /// subscriber got nothing and the next unchanged evaluation was reported again.
+    func testABanditAssignmentIsReplayedAndNotReportedTwice() throws {
+        let key = "bandit-\(UUID().uuidString)"
+        let sdk = makeSDK(experimentKey: "unused-\(UUID().uuidString)")
+        try setFeatures(sdk, """
+            {"bandit-feature":{"defaultValue":"off","rules":[
+                {"key":"\(key)","contextualVariations":["a","b"],"weights":[0.5,0.5],"coverage":1}
+            ]}}
+            """)
+        var early = 0, late = 0
+        sdk.subscribe { _, _ in early += 1 }
+        evaluate(sdk, "bandit-feature")
+        XCTAssertEqual(early, 1)
+
+        sdk.subscribe { _, _ in late += 1 }
+        evaluate(sdk, "bandit-feature")
+
+        XCTAssertEqual(late, 1, "the bandit assignment in force was not replayed")
+        XCTAssertEqual(early, 1, "an unchanged bandit assignment was reported again")
+    }
+
     /// A subscriber reading a feature from its catch-up callback can change an assignment further
     /// down the replay list. It hears the new assignment as it happens and must not then be handed
     /// the older one from the snapshot.

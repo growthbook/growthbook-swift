@@ -915,7 +915,9 @@ protocol GrowthBookProtocol: AnyObject {
 
     /// Calls `subscribers` in turn, checking before each call that the notification still applies:
     /// no `clearSubscriptions()` since it was queued and, with `onlyWhileCurrent`, the result is
-    /// still the recorded assignment.
+    /// still the recorded assignment and was made for the current user. `setAttributes` leaves the
+    /// record alone, so a callback that switches the user would otherwise leave the rest of the
+    /// list — or the rest of a replay — to be handed the previous user's assignment.
     ///
     /// Checked per subscriber rather than once for the list: a callback can re-enter the SDK, and
     /// the nested `withLock` delivers what that changed straight away. Subscriber 1 reading a
@@ -937,7 +939,8 @@ protocol GrowthBookProtocol: AnyObject {
             let applies = withLock {
                 subscriptionEpoch == epoch
                     && (!onlyWhileCurrent
-                        || lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, result) } == true)
+                        || (lastAssignments[experiment.key].map { Self.isSameAssignment($0.result, result) } == true
+                            && isCurrentUsers(result)))
             }
             guard applies else { return }
             subscriber(experiment, result)
@@ -1003,7 +1006,9 @@ protocol GrowthBookProtocol: AnyObject {
     /// otherwise be replayed — and to a feature still in the payload. Entries that no longer apply
     /// are dropped. Must be called under the lock.
     ///
-    /// Also dropped: an experiment whose rule is gone from its feature, and one whose feature is now
+    /// Also dropped: an experiment whose rule is gone from its feature (a rule counts whether its
+    /// variations are under `variations` or, for a contextual bandit, `contextualVariations` — the
+    /// evaluator reads either), and one whose feature is now
     /// forced (`setForcedFeatures`), since neither can be the user's assignment any more. Not
     /// detected without re-evaluating: a rule whose condition stopped matching after an unrelated
     /// attribute changed, or changed weights — the next read of the feature reports the change.
@@ -1011,23 +1016,30 @@ protocol GrowthBookProtocol: AnyObject {
         let evalData = contextManager.getEvaluationData()
         let features = evalData.features
         let forced = evalData.forcedFeatureValues?.dictionaryValue ?? [:]
-        let attributes = contextManager.getEvalContext().userContext.attributes
         var inForce: [(Experiment, ExperimentResult)] = []
         for key in lastAssignments.keys.sorted() {
             guard let (experiment, result) = lastAssignments[key] else { continue }
             if let featureId = result.featureId {
                 guard let feature = features[featureId],
-                      feature.rules?.contains(where: { $0.variations != nil && ($0.key ?? featureId) == key }) == true else {
+                      feature.rules?.contains(where: { ($0.contextualVariations ?? $0.variations) != nil && ($0.key ?? featureId) == key }) == true else {
                     lastAssignments[key] = nil   // the feature, or its experiment rule, left the payload
                     continue
                 }
                 guard forced[featureId] == nil else { continue }   // overridden for now, not forgotten
             }
-            let currentValue = Utils.hashableValue(attributes[result.hashAttribute ?? "id"]) ?? ""
-            guard currentValue == (result.valueHash ?? "") else { continue }   // another user's
+            guard isCurrentUsers(result) else { continue }   // another user's
             inForce.append((experiment, result))
         }
         return inForce
+    }
+
+    /// Whether `result` was made for the user the attributes describe now: its hash attribute
+    /// still has the value it was bucketed on. Must be called under the lock.
+    private func isCurrentUsers(_ result: ExperimentResult) -> Bool {
+        // The attributes the evaluation context is built from, read without building one: this
+        // runs before every subscriber call, and the context is rebuilt after each evaluation.
+        let attributes = contextManager.getEvaluationData().evaluationAttributes
+        return (Utils.hashableValue(attributes[result.hashAttribute ?? "id"]) ?? "") == (result.valueHash ?? "")
     }
 
     /// Remove all experiment callback functions.
