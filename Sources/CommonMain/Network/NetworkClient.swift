@@ -3,6 +3,9 @@ import Foundation
 /// Network Dispatcher Protocol for API Consumption
 ///
 /// Implement this protocol to define specific implementation for Network Calls - to be made by SDK
+///
+/// Every call must end by calling exactly one of `successResult` or `errorResult`, once. The SDK
+/// sends one features request at a time, so a call that never reports holds back every later refresh.
 @objc public protocol NetworkProtocol: AnyObject {
     func consumeGETRequest(url: String, successResult: @escaping (Data) -> Void, errorResult: @escaping (Error) -> Void)
     func consumePOSTRequest(url: String, params: [String : Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (Error) -> Void)
@@ -42,7 +45,19 @@ class CoreNetworkClient: NetworkProtocol {
     }
     
     private func perform(urlString: String, method: String, params: [String: Any]?, successResult: @escaping (Data) -> Void, errorResult: @escaping (Error) -> Void) {
-        guard let url = URL(string: urlString) else { return }
+        // Every request must end in one of the two callbacks: the features fetch sends one
+        // request at a time, so a request that never reports would hold back every later refresh.
+        guard let url = URL(string: urlString) else {
+            // The URL is left out of the message: it carries the client key, and the error reaches
+            // the logs and the app's refresh handler.
+            // Asynchronous, like every other outcome, so no callback runs before the caller returns.
+            DispatchQueue.global().async {
+                errorResult(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid request URL"
+                ]))
+            }
+            return
+        }
         
         var request = URLRequest(url: url)
         request.httpMethod = method

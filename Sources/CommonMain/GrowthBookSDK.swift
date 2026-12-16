@@ -197,6 +197,14 @@ protocol GrowthBookProtocol: AnyObject {
         return self
     }
 
+    /// Sets how refreshes balance the on-disk cache against the network. Defaults to `.cacheFirst`.
+    /// - Parameter policy: CachePolicy
+    /// - Returns: GrowthBookBuilder
+    @objc public func setCachePolicy(_ policy: CachePolicy) -> GrowthBookBuilder {
+        growthBookBuilderModel.cachePolicy = policy
+        return self
+    }
+
     /// Forces specific experiments to use designated variations
     /// - Parameter forcedVariations: [String: Int]
     /// - Returns: GrowthBookBuilder
@@ -301,6 +309,7 @@ protocol GrowthBookProtocol: AnyObject {
             backgroundSync: growthBookBuilderModel.backgroundSync,
             stableSession: growthBookBuilderModel.stableSession,
             remoteEval: growthBookBuilderModel.remoteEval,
+            cachePolicy: growthBookBuilderModel.cachePolicy,
             trackingClosure: growthBookBuilderModel.trackingClosure,
             stickyBucketService: growthBookBuilderModel.stickyBucketService,
             plugins: growthBookBuilderModel.plugins
@@ -641,7 +650,7 @@ protocol GrowthBookProtocol: AnyObject {
             banditsAwaitRemote = preloadedContextualBanditsUnreadable
         }
 
-        self.featureVM = FeaturesViewModel(delegate: self, dataSource: FeaturesDataSource(dispatcher: networkDispatcher), cachingManager: cachingManager, ttlSeconds: ttlSeconds, preloadedFeatures: features)
+        self.featureVM = FeaturesViewModel(delegate: self, dataSource: FeaturesDataSource(dispatcher: networkDispatcher), cachingManager: cachingManager, ttlSeconds: ttlSeconds, preloadedFeatures: features, cachePolicy: contextManager.getGlobalConfig().cachePolicy)
 
         let evalData = contextManager.getEvaluationData()
         let globalConfig = contextManager.getGlobalConfig()
@@ -674,6 +683,11 @@ protocol GrowthBookProtocol: AnyObject {
 
         // Logger setup. if we have logHandler we have to re-initialise logger
         logger.minLevel = logLevel
+
+        if globalConfig.cacheOnlyReplacedForRemoteEval {
+            logger.error("The .cacheOnly cache policy is not supported with remoteEval and is treated as .cacheFirst: " +
+                         "a cached remote evaluation belongs to the attributes it was made for.")
+        }
 
         if let service = globalConfig.stickyBucketService,
            let docs = evalData.stickyBucketAssignmentDocs {

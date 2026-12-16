@@ -36,12 +36,33 @@ class FeaturesViewModel {
     let manager: CachingLayer
     internal var sseHandler: SSEHandler?
     private let ttlSeconds: Int
+    /// Guarded by `stateLock`: written from network and stream callbacks, read by every refresh.
     private var expiresAt: TimeInterval?
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
     private var latestRemoteEvalRequest = 0
+    /// Local-eval fetches run one at a time, so overlapping refreshes neither pile up retry chains
+    /// nor race each other's replies: replies are applied, saved and ETag-tagged in the order the
+    /// requests were sent. This relies on the dispatcher answering every request (see
+    /// `NetworkProtocol`); `CoreNetworkClient` does, at worst through URLSession's idle timeout.
+    private enum LocalFetchState {
+        case idle
+        /// A request is out. `followUp`: a refresh arrived meanwhile, and is sent once the reply is in.
+        case awaitingReply(followUp: Bool)
+        /// Waiting to send a retry. A refresh meanwhile is answered by that retry, which goes out
+        /// after it, so the server's backoff is kept.
+        case backingOff
+    }
+    private var localFetch: LocalFetchState = .idle
+    /// Guards `localFetch` and `expiresAt`. Its own lock rather than the delegate's, as the retry
+    /// timer and network callbacks use it too.
+    private let stateLock = NSLock()
+    /// How refreshes balance the on-disk cache against the network. Fixed at init, like
+    /// `ttlSeconds`, so it is already in effect for the cache read `init` does.
+    let cachePolicy: CachePolicy
     
-    init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil) {
+    init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil, cachePolicy: CachePolicy = .cacheFirst) {
+        self.cachePolicy = cachePolicy
         self.delegate = delegate
         self.dataSource = dataSource
         self.manager = cachingManager
@@ -56,18 +77,27 @@ class FeaturesViewModel {
     
     
     private func isCacheExpired() -> Bool {
-        if expiresAt == nil,
+        // A cache written by an earlier run sets the expiry the first time it's needed. Read
+        // outside the lock, so no one waits on the disk.
+        if stateLock.withLock({ expiresAt == nil }),
            let data = manager.getContent(fileName: Constants.featureCache),
            let envelope = try? JSONDecoder().decode(CachedFeaturesEnvelope.self, from: data) {
-            expiresAt = envelope.cachedAt + Double(ttlSeconds)
+            stateLock.withLock {
+                if expiresAt == nil { expiresAt = envelope.cachedAt + Double(ttlSeconds) }
+            }
         }
+        return stateLock.withLock { isCacheExpiredLocked() }
+    }
+
+    /// `isCacheExpired` for a caller holding `stateLock`, without the disk fallback.
+    private func isCacheExpiredLocked() -> Bool {
         guard let expiresAt else { return true }
         return Date().timeIntervalSince1970 >= expiresAt
     }
 
     private func saveFeatures(_ features: Features) {
         let now = Date().timeIntervalSince1970
-        expiresAt = now + Double(ttlSeconds)
+        stateLock.withLock { expiresAt = now + Double(ttlSeconds) }
         let envelope = CachedFeaturesEnvelope(features: features, cachedAt: now)
         if let data = try? JSONEncoder().encode(envelope) {
             manager.saveContent(fileName: Constants.featureCache, content: data)
@@ -90,6 +120,12 @@ class FeaturesViewModel {
     }
     
     func connectBackgroundSync(sseUrl: String) {
+        // .cacheOnly never touches the network, and a streamed payload would replace the cache.
+        // Checked here rather than at the call site, so no caller can open a stream past it.
+        guard cachePolicy != .cacheOnly else {
+            logger.info("backgroundSync is ignored under the .cacheOnly cache policy: no streaming connection is opened.")
+            return
+        }
         guard let url = URL(string: sseUrl) else { return }
         
         // Disconnect existing connection if any
@@ -198,7 +234,8 @@ class FeaturesViewModel {
     }
     
     
-    private static let initialRetryDelay: TimeInterval = 1.0
+    // Internal so tests can shorten the backoff
+    var initialRetryDelay: TimeInterval = 1.0
     private static let maxRetryDelay: TimeInterval = 60.0
     // Internal so tests can set to 0 to skip retry delays
     var maxRetryAttempts: Int = 5
@@ -207,8 +244,19 @@ class FeaturesViewModel {
     /// - Parameter force: fetch even while the cached features are fresh. Remote-eval results
     ///   depend on the request's attributes and forced values, so a change to those must refetch.
     func fetchFeatures(apiUrl: String?, remoteEval: Bool = false, payload: RemoteEvalParams? = nil, force: Bool = false) {
+        // .cacheOnly — never touch the network: re-read the cache, the only source, and report
+        // whether it held anything. A forced fetch reads nothing, as re-applying the cache would
+        // replace newer in-memory state; `GlobalConfig` never pairs .cacheOnly with remote eval,
+        // the only source of a forced fetch, so that is only for internal callers.
+        if cachePolicy == .cacheOnly {
+            let cacheError = force ? nil : fetchCachedFeatures(logging: true)
+            delegate?.featuresUpdateIsComplete(error: cacheError, isRemote: false)
+            return
+        }
+
         // Check for cache data. A forced fetch skips it: the in-memory state is already current,
-        // and the reply replaces it.
+        // and the reply replaces it. For remote eval the cache holds the evaluation for the
+        // previous inputs, so re-applying it would serve stale results until the reply lands.
         if !force {
             fetchCachedFeatures(logging: true)
         }
@@ -216,7 +264,10 @@ class FeaturesViewModel {
             delegate?.featuresUpdateIsComplete(error: .invalidAPIURL, isRemote: false)
             return
         }
-        guard force || isCacheExpired() else {
+
+        // .networkFirst always attempts the network (keeping the already-applied state on
+        // failure); .cacheFirst only fetches when the cache is expired or the fetch is forced.
+        guard force || cachePolicy == .networkFirst || isCacheExpired() else {
             delegate?.featuresUpdateIsComplete(error: nil, isRemote: true)
             return
         }
@@ -246,8 +297,54 @@ class FeaturesViewModel {
                 }
             }
         } else {
-            doFetchFeatures(apiUrl: apiUrl, attempt: 0, delay: Self.initialRetryDelay)
+            // One request at a time. A refresh while one is out is sent once its reply is in, so it
+            // still sees anything published after it was made. A refresh during the backoff is
+            // answered by the retry.
+            let send: Bool = stateLock.withLock {
+                switch localFetch {
+                case .idle:
+                    localFetch = .awaitingReply(followUp: false)
+                    return true
+                case .awaitingReply:
+                    localFetch = .awaitingReply(followUp: true)
+                    return false
+                case .backingOff:
+                    return false
+                }
+            }
+            guard send else {
+                logger.debug("A features request is already out or waiting to retry; this refresh shares it.")
+                return
+            }
+            doFetchFeatures(apiUrl: apiUrl, attempt: 0, delay: initialRetryDelay)
         }
+    }
+
+    /// Ends a request whose reply was applied and reported, and sends the refresh that arrived while
+    /// it was out, if any. Called after the outcome is reported, so a refresh from the refresh
+    /// handler is sent rather than lost. Decided in one critical section, so a refresh arriving
+    /// meanwhile either is seen here or finds the state idle. Under .cacheFirst a follow-up is
+    /// skipped when the reply renewed the cache.
+    private func finishLocalFetch(apiUrl: String) {
+        let followUp: Bool = stateLock.withLock {
+            if case .awaitingReply(followUp: true) = localFetch,
+               cachePolicy == .networkFirst || isCacheExpiredLocked() {
+                localFetch = .awaitingReply(followUp: false)
+                return true
+            }
+            localFetch = .idle
+            return false
+        }
+        if followUp {
+            doFetchFeatures(apiUrl: apiUrl, attempt: 0, delay: initialRetryDelay)
+        }
+    }
+
+    /// Ends a request that failed, before the failure is reported. A refresh made while it was out
+    /// shares the failure — sending again at once would ignore the backoff, or fail the same way —
+    /// but one made from the refresh handler, once the failure is known, is sent.
+    private func endFailedLocalFetch() {
+        stateLock.withLock { localFetch = .idle }
     }
 
     /// Whether repeating a failed fetch has any chance of succeeding.
@@ -295,28 +392,44 @@ class FeaturesViewModel {
             guard let self else { return }
             switch result {
             case .success(let data):
-                self.prepareFeaturesData(data: data)
+                // Features that couldn't be applied are a failure: no follow-up at once. A saved-groups
+                // or bandits error still reports, but the features are new, so a follow-up goes on.
+                let (error, featuresApplied) = self.applyPayload(data: data)
+                if !featuresApplied { self.endFailedLocalFetch() }
+                self.delegate?.featuresUpdateIsComplete(error: error, isRemote: true)
+                if featuresApplied { self.finishLocalFetch(apiUrl: apiUrl) }
             case .failure(let error):
                 if (error as NSError).code == 304 {
                     self.renewCacheTTL()
                     let cachedError = self.fetchCachedFeatures(isRemote: true)
                     self.delegate?.featuresUpdateIsComplete(error: cachedError, isRemote: true)
+                    self.finishLocalFetch(apiUrl: apiUrl)
                     return
                 }
                 if attempt < maxRetryAttempts, Self.isRetryable(error) {
-                    logger.info("GrowthBook: fetch failed, retrying in \(Int(delay))s (attempt \(attempt + 1)/\(maxRetryAttempts))")
-                    DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
-                        self?.doFetchFeatures(apiUrl: apiUrl, attempt: attempt + 1, delay: min(delay * 2, Self.maxRetryDelay))
-                    }
+                    self.scheduleRetry(apiUrl: apiUrl, attempt: attempt + 1, delay: delay)
                 } else {
                     let cause = Self.isRetryable(error) ? "after \(maxRetryAttempts) retries" : "without retrying, the failure is permanent"
                     logger.info("Failed to get features from remote \(cause): \(error.localizedDescription)")
                     let sdkError: SDKError = .failedToFetchData(error)
+                    self.endFailedLocalFetch()
                     self.delegate?.featuresFetchFailed(error: sdkError, isRemote: true)
                     self.fetchCachedFeatures(isRemote: true)
                     self.delegate?.featuresUpdateIsComplete(error: sdkError, isRemote: true)
                 }
             }
+        }
+    }
+
+    /// Sends retry `attempt` after `delay`. A refresh during the wait shares the retry, which goes
+    /// out after it, so the backoff a busy server asked for is kept.
+    private func scheduleRetry(apiUrl: String, attempt: Int, delay: TimeInterval) {
+        stateLock.withLock { localFetch = .backingOff }
+        logger.info("GrowthBook: fetch failed, retrying in \(Int(delay))s (attempt \(attempt)/\(maxRetryAttempts))")
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.stateLock.withLock { self.localFetch = .awaitingReply(followUp: false) }
+            self.doFetchFeatures(apiUrl: apiUrl, attempt: attempt, delay: min(delay * 2, Self.maxRetryDelay))
         }
     }
     
@@ -326,11 +439,16 @@ class FeaturesViewModel {
 
     /// Cache API Response and push success event
     func prepareFeaturesData(data: Data) {
+        delegate?.featuresUpdateIsComplete(error: applyPayload(data: data).error, isRemote: true)
+    }
+
+    /// Applies and caches a payload.
+    /// - Returns: the error to report, if any part couldn't be applied, and whether the features
+    ///   were — a saved-groups or bandits error still leaves them applied.
+    private func applyPayload(data: Data) -> (error: SDKError?, featuresApplied: Bool) {
         // Call Success Delegate with mention of data available with remote
         var occurredError: SDKError? = nil
-        defer {
-            delegate?.featuresUpdateIsComplete(error: occurredError, isRemote: true)
-        }
+        var featuresApplied = false
 
         let decoder = JSONDecoder()
         if let jsonPetitions = try? decoder.decode(FeaturesDataModel.self, from: data) {
@@ -341,29 +459,31 @@ class FeaturesViewModel {
                     if let features = crypto.getFeaturesFromEncryptedFeatures(encryptedString: encryptedString, encryptionKey: encryptionKey) {
                         saveFeatures(features)
                         delegate?.featuresFetchedSuccessfully(features: features, isRemote: true)
+                        featuresApplied = true
                     } else {
                         let error: SDKError = .failedEncryptedFeatures
                         delegate?.featuresFetchFailed(error: error, isRemote: true)
                         occurredError = error
                         logger.error("Failed get features from encrypted features")
-                        return
+                        return (occurredError, featuresApplied)
                     }
                 } else {
                     let error: SDKError = .failedMissingKey
                     delegate?.featuresFetchFailed(error: error, isRemote: true)
                     occurredError = error
                     logger.error("Failed get encryption key or it's empty")
-                    return
+                    return (occurredError, featuresApplied)
                 }
             } else if let features = jsonPetitions.features {
                 saveFeatures(features)
                 delegate?.featuresFetchedSuccessfully(features: features, isRemote: true)
+                featuresApplied = true
             } else {
                 let error: SDKError = .failedMissingKey
                 delegate?.featuresFetchFailed(error: error, isRemote: true)
                 occurredError = error
                 logger.error("Failed get encrypted features or it's empty")
-                return
+                return (occurredError, featuresApplied)
             }
             
             // Encrypted groups that can't be opened are an error, not a payload without groups:
@@ -412,7 +532,7 @@ class FeaturesViewModel {
                     delegate?.contextualBanditsFetchFailed(error: error, isRemote: true)
                     occurredError = error
                     logger.error("Failed get contextual bandits from encrypted contextual bandits")
-                    return
+                    return (occurredError, featuresApplied)
                 }
             } else if let contextualBandits = jsonPetitions.contextualBandits {
                 if let contextualBanditsData = try? JSONEncoder().encode(contextualBandits) {
@@ -432,8 +552,9 @@ class FeaturesViewModel {
             delegate?.featuresFetchFailed(error: .failedParsedData, isRemote: true)
             occurredError = error
             logger.error("Failed get features data model")
-            return
+            return (occurredError, featuresApplied)
         }
+        return (occurredError, featuresApplied)
     }
     
 }
