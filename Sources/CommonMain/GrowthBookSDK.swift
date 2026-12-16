@@ -627,6 +627,9 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func close() {
         let registry = withLock { contextManager.getGlobalConfig().pluginRegistry }
         registry.close()
+        // The exposure history is deliberately kept. close() shuts the plugins only: evaluations
+        // and the tracking callback carry on, and clearing the history would re-send the app's
+        // callback every exposure this instance has already seen. It is released with the instance.
     }
 
     deinit {
