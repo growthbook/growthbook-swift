@@ -218,6 +218,92 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
     }
 
+    /// The same for a supplied payload: the builder applies and caches it before any cache read.
+    func testACacheReadAfterASuppliedPayloadKeepsItsDefinitionsWhenTheirFileIsMissing() {
+        let clientKey = "interleave-missing-file-after-preload"
+        let cache = DroppingCache(dropping: Constants.interleavingsCache, apiKey: clientKey)
+        cache.clearCache()
+        defer { cache.clearCache() }
+
+        let sdk = GrowthBookBuilder(apiHost: testApiHost, clientKey: clientKey, attributes: ["id": "u1"],
+                                    features: Self.payload().data(using: .utf8)!, trackingCallback: { _, _ in },
+                                    backgroundSync: false, ttlSeconds: 60)
+            .setRefreshHandler(refreshHandler: { [weak self] _ in self?.onRefresh() })
+            .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: nil, error: SDKError.failedToLoadData))
+            .setCachingManager(cachingManager: cache)
+            .initializer()
+        XCTAssertNotNil(cache.getContent(fileName: Constants.featureCache))
+        XCTAssertNil(cache.getContent(fileName: Constants.interleavingsCache), "the write was dropped")
+
+        // Offline: the refresh reads the cache, then falls back to it again
+        let refreshed = expectation(description: "refreshed")
+        refreshed.assertForOverFulfill = false
+        onRefresh = { refreshed.fulfill() }
+        sdk.refreshCache()
+        wait(for: [refreshed], timeout: 2)
+
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
+        XCTAssertTrue(try draft(sdk).inExperiment)
+    }
+
+    /// A payload's sections are applied under one hold of the SDK's lock, so an `interleave` call
+    /// can't see the new `$interleave:` flag with the previous payload's definitions.
+    func testAPayloadsSectionsAreAppliedUnderOneLockHold() {
+        let recorder = LockRecorder()
+        let viewModel = FeaturesViewModel(delegate: recorder,
+                                          dataSource: FeaturesDataSource(dispatcher: MockNetworkClient(successResponse: nil, error: nil)),
+                                          cachingManager: CachingManager(apiKey: "interleave-one-lock-hold"),
+                                          ttlSeconds: 0, preloadedFeatures: [:])
+        defer { viewModel.manager.clearCache() }
+
+        viewModel.prepareFeaturesData(data: Self.payload().data(using: .utf8)!)
+
+        let applied = recorder.calls.filter { $0.name != "featuresUpdateIsComplete" }
+        XCTAssertEqual(applied.map(\.name),
+                       ["featuresAPIModel", "features", "savedGroupsCleared", "interleavings", "contextualBanditsCleared"])
+        let holds = Set(applied.map(\.hold))
+        XCTAssertEqual(holds.count, 1, "all in one hold")
+        XCTAssertFalse(holds.contains(0), "and under the lock")
+    }
+
+    /// A decrypted section that isn't an object counts as none, as an unencrypted one does: it
+    /// clears the definitions rather than failing to decrypt and keeping them.
+    func testAnEncryptedSectionThatIsNotAnObjectCountsAsNone() throws {
+        let clientKey = "interleave-encrypted-not-object"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        let client = MockNetworkClient(successResponse: Self.payload(), error: nil)
+        let sdk = makeNetworkSDK(clientKey: clientKey, client: client, encryptionKey: encryptionKey)
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
+
+        refresh(sdk, client: client,
+                with: #"{"features":{\#(Self.flag)},"encryptedInterleavings":"\#(try encrypt("[]"))"}"#)
+
+        XCTAssertTrue(sdk.getInterleaveRankers().isEmpty)
+        XCTAssertEqual(manager.getContent(fileName: Constants.interleavingsCache), Data())
+    }
+
+    func testASuppliedEncryptedSectionThatIsNotAnObjectCountsAsNone() throws {
+        let clientKey = "interleave-preloaded-encrypted-not-object"
+        let manager = CachingManager(apiKey: clientKey)
+        manager.clearCache()
+        defer { manager.clearCache() }
+        manager.saveContent(fileName: Constants.interleavingsCache, content: Data(Self.definition().utf8))
+        let payload = #"{"features":{\#(Self.flag)},"encryptedInterleavings":"\#(try encrypt(#""not an object""#))"}"#
+
+        let sdk = GrowthBookBuilder(apiHost: testApiHost, clientKey: clientKey, encryptionKey: encryptionKey,
+                                    attributes: ["id": "u1"], features: payload.data(using: .utf8)!,
+                                    trackingCallback: { _, _ in }, backgroundSync: false)
+            .setStableSession(true)
+            .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: nil, error: SDKError.failedToLoadData))
+            .initializer()
+
+        XCTAssertTrue(sdk.getInterleaveRankers().isEmpty)
+        XCTAssertEqual(manager.getContent(fileName: Constants.interleavingsCache), Data(),
+                       "cleared, not kept as for one that can't be decrypted")
+    }
+
     func testWithoutStableSessionANewPayloadReplacesTheDefinitions() {
         let clientKey = "interleave-replaced"
         let manager = CachingManager(apiKey: clientKey)
@@ -263,6 +349,27 @@ class InterleaveTests: XCTestCase {
         XCTAssertEqual(event.properties["items"].arrayValue.map { $0["itemId"].stringValue },
                        result.result)
         XCTAssertGreaterThan(event.properties["timestamp"].int64Value, 1_700_000_000_000, "milliseconds")
+        XCTAssertEqual(event.attributes["id"], "u1")
+    }
+
+    /// A plugin can change the user while the flag is evaluated. The exposure reports the user the
+    /// flag was evaluated for.
+    func testTheExposureReportsTheUserTheFlagWasEvaluatedFor() throws {
+        let switcher = AttributeSwitcher()
+        let recorder = EventRecorder()
+        var exposures: [InterleaveExposure] = []
+        let sdk = GrowthBookBuilder(features: Self.payload().data(using: .utf8)!, attributes: ["id": "u1"],
+                                    trackingCallback: { _, _ in }, refreshHandler: nil, backgroundSync: false)
+            .addPlugin(switcher)
+            .addPlugin(recorder)
+            .setInterleaveExposureHandler { exposures.append($0) }
+            .initializer()
+        switcher.sdk = sdk
+
+        XCTAssertTrue(try draft(sdk).inExperiment)
+
+        XCTAssertEqual(exposures.map(\.hashValue), ["u1"])
+        let event = try XCTUnwrap(recorder.events.first { $0.name == InterleaveExposure.eventName })
         XCTAssertEqual(event.attributes["id"], "u1")
     }
 
@@ -485,6 +592,48 @@ class InterleaveTests: XCTestCase {
             guard fileName != dropped else { return }
             super.saveContent(fileName: fileName, content: content)
         }
+    }
+
+    /// Switches the user to `u2` when the interleave flag is evaluated.
+    private final class AttributeSwitcher: GrowthBookPlugin {
+        weak var sdk: GrowthBookSDK?
+
+        func onFeatureEvaluated(featureKey: String, result: FeatureResult, attributes: JSON?) {
+            if featureKey.hasPrefix(InterleavingDefinition.featurePrefix) {
+                sdk?.setAttributes(attributes: ["id": "u2"])
+            }
+        }
+    }
+
+    /// Records the delegate calls a payload makes, each with the hold of `performLocked` it ran
+    /// in: 0 outside, otherwise the hold's 1-based number.
+    private final class LockRecorder: FeaturesFlowDelegate {
+        struct Call { let name: String; let hold: Int }
+        private(set) var calls: [Call] = []
+        private var depth = 0
+        private var holds = 0
+
+        func performLocked(_ body: () -> Void) {
+            if depth == 0 { holds += 1 }
+            depth += 1
+            body()
+            depth -= 1
+        }
+
+        private func record(_ name: String) { calls.append(Call(name: name, hold: depth > 0 ? holds : 0)) }
+
+        func featuresFetchedSuccessfully(features: Features, isRemote: Bool) { record("features") }
+        func featuresAPIModelSuccessfully(model: FeaturesDataModel) { record("featuresAPIModel") }
+        func featuresFetchFailed(error: SDKError, isRemote: Bool) { record("featuresFetchFailed") }
+        func savedGroupsFetchFailed(error: SDKError, isRemote: Bool) { record("savedGroupsFetchFailed") }
+        func savedGroupsFetchedSuccessfully(savedGroups: JSON, isRemote: Bool) { record("savedGroups") }
+        func savedGroupsCleared(isRemote: Bool) { record("savedGroupsCleared") }
+        func contextualBanditsFetchFailed(error: SDKError, isRemote: Bool) { record("contextualBanditsFetchFailed") }
+        func contextualBanditsFetchedSuccessfully(contextualBandits: JSON, isRemote: Bool) { record("contextualBandits") }
+        func contextualBanditsCleared(isRemote: Bool) { record("contextualBanditsCleared") }
+        func interleavingsFetchedSuccessfully(interleavings: JSON, isRemote: Bool) { record("interleavings") }
+        func interleavingsCleared(isRemote: Bool) { record("interleavingsCleared") }
+        func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) { record("featuresUpdateIsComplete") }
     }
 
     private final class EventRecorder: GrowthBookPlugin {

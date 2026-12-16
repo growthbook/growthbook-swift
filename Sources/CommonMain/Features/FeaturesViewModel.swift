@@ -56,6 +56,9 @@ class FeaturesViewModel {
         self.dataSource = dataSource
         self.manager = cachingManager
         self.ttlSeconds = ttlSeconds
+        // A supplied payload is applied, and cached by the builder, before any cache read, so a
+        // missing interleavings file is one that failed to write rather than one an older SDK left
+        self.hasAppliedPayload = preloadedFeatures != nil
         // Skip the cache read when the caller has already supplied parsed features.
         // This eliminates the disk round-trip that would otherwise occur on every init
         // when features are provided directly to the builder.
@@ -116,6 +119,10 @@ class FeaturesViewModel {
     @discardableResult
     private func fetchCachedFeatures(logging: Bool = false, isRemote: Bool = false) -> SDKError? {
         var occurredError: SDKError? = nil
+        // Applied together once everything is read: see `applyStaged`
+        let staged = StagedUpdates()
+        let stage = staged.add
+        defer { applyStaged(staged) }
         // Check for cache data
         if let data = manager.getContent(fileName: Constants.featureCache) {
             let decoder = JSONDecoder()
@@ -123,26 +130,26 @@ class FeaturesViewModel {
             // first even with an encryption key; an encrypted string is still read for older caches.
             if let features = try? decoder.decode(Features.self, from: data) {
                 // Call Success Delegate with mention of data available but its not remote
-                delegate?.featuresFetchedSuccessfully(features: features, isRemote: isRemote)
+                stage { $0.featuresFetchedSuccessfully(features: features, isRemote: isRemote) }
             } else if let encryptedString = String(data: data, encoding: .utf8), let encryptionKey, !encryptionKey.isEmpty {
                 let crypto: CryptoProtocol = Crypto()
                 if let features = crypto.getFeaturesFromEncryptedFeatures(encryptedString: encryptedString, encryptionKey: encryptionKey) {
-                    delegate?.featuresFetchedSuccessfully(features: features, isRemote: isRemote)
+                    stage { $0.featuresFetchedSuccessfully(features: features, isRemote: isRemote) }
                 } else {
                     let error = SDKError.failedParsedEncryptedData
-                    delegate?.featuresFetchFailed(error: error, isRemote: isRemote)
+                    stage { $0.featuresFetchFailed(error: error, isRemote: isRemote) }
                     if logging { logger.error("Failed get features from cached encrypted features") }
                     return error
                 }
             } else {
                 let error = SDKError.failedParsedData
-                delegate?.featuresFetchFailed(error: error, isRemote: isRemote)
+                stage { $0.featuresFetchFailed(error: error, isRemote: isRemote) }
                 occurredError = error
                 if logging { logger.error("Failed parse local data") }
             }
         } else {
             let error = SDKError.failedToLoadData
-            delegate?.featuresFetchFailed(error: error, isRemote: isRemote)
+            stage { $0.featuresFetchFailed(error: error, isRemote: isRemote) }
             occurredError = error
             if logging { logger.info("Cache directory is empty. Nothing to fetch.") }
         }
@@ -154,41 +161,41 @@ class FeaturesViewModel {
         // reported like a payload without them so stableSession locks that in.
         if let savedGroupsData = manager.getContent(fileName: Constants.savedGroupsCache) {
             if savedGroupsData.isEmpty {
-                delegate?.savedGroupsCleared(isRemote: false)
+                stage { $0.savedGroupsCleared(isRemote: false) }
             } else if let savedGroups = try? JSONDecoder().decode(JSON.self, from: savedGroupsData),
                       savedGroups.type == .dictionary {
-                delegate?.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: false)
+                stage { $0.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: false) }
             } else if let encryptionKey, !encryptionKey.isEmpty,
                       let encryptedString = String(data: savedGroupsData, encoding: .utf8),
                       let savedGroups = Crypto().getSavedGroupsFromEncryptedFeatures(encryptedString: encryptedString, encryptionKey: encryptionKey) {
-                delegate?.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: false)
+                stage { $0.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: false) }
             }
         }
 
         if let contextualBanditsData = manager.getContent(fileName: Constants.contextualBanditsCache) {
             if contextualBanditsData.isEmpty {
-                delegate?.contextualBanditsCleared(isRemote: false)
+                stage { $0.contextualBanditsCleared(isRemote: false) }
             } else if let contextualBandits = try? JSONDecoder().decode(JSON.self, from: contextualBanditsData),
                       contextualBandits.type == .dictionary {
-                delegate?.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: false)
+                stage { $0.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: false) }
             } else if let encryptionKey, !encryptionKey.isEmpty,
                       let encryptedString = String(data: contextualBanditsData, encoding: .utf8),
                       let contextualBandits = Crypto().getContextualBanditsFromEncryptedFeatures(encryptedString: encryptedString, encryptionKey: encryptionKey) {
-                delegate?.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: false)
+                stage { $0.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: false) }
             }
         }
 
         if let interleavingsData = manager.getContent(fileName: Constants.interleavingsCache) {
             if interleavingsData.isEmpty {
-                delegate?.interleavingsCleared(isRemote: false)
+                stage { $0.interleavingsCleared(isRemote: false) }
             } else if let interleavings = try? JSONDecoder().decode(JSON.self, from: interleavingsData),
                       interleavings.type == .dictionary {
-                delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false)
+                stage { $0.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false) }
             } else if let encryptionKey, !encryptionKey.isEmpty,
                       let encryptedString = String(data: interleavingsData, encoding: .utf8),
                       let interleavings = Crypto().getInterleavingsFromEncrypted(encryptedString: encryptedString, encryptionKey: encryptionKey),
                       interleavings.type == .dictionary {
-                delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false)
+                stage { $0.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: false) }
             }
         } else if occurredError == nil {
             // Features cached without an interleavings file, as an SDK from before interleaving
@@ -196,12 +203,10 @@ class FeaturesViewModel {
             // session's interleavings with these features rather than taking the next payload's.
             // Only until this process applies a payload: after that a missing file is one being
             // written right now, or one that failed to write, and clearing would drop live
-            // definitions. Checked and cleared under the lock that `prepareFeaturesData` sets
-            // the flag under, so a payload can't start in between.
-            performLocked {
-                if !hasAppliedPayload {
-                    delegate?.interleavingsCleared(isRemote: false)
-                }
+            // definitions. Checked when the staged calls run, under the lock that
+            // `prepareFeaturesData` sets the flag under, so a payload can't start in between.
+            stage { [self] delegate in
+                if !hasAppliedPayload { delegate.interleavingsCleared(isRemote: false) }
             }
         }
         return occurredError
@@ -285,12 +290,16 @@ class FeaturesViewModel {
         defer {
             delegate?.featuresUpdateIsComplete(error: occurredError, isRemote: true)
         }
+        // Applied together, on every exit and before the completion above: see `applyStaged`
+        let staged = StagedUpdates()
+        let stage = staged.add
+        defer { applyStaged(staged) }
 
         let decoder = JSONDecoder()
         if let jsonPetitions = try? decoder.decode(FeaturesDataModel.self, from: data) {
             // Before the features are cached: see fetchCachedFeatures' missing interleavings file
             performLocked { hasAppliedPayload = true }
-            delegate?.featuresAPIModelSuccessfully(model: jsonPetitions)
+            stage { $0.featuresAPIModelSuccessfully(model: jsonPetitions) }
             if let encryptedString = jsonPetitions.encryptedFeatures {
                 if let encryptionKey = encryptionKey, !encryptionKey.isEmpty {
                     let crypto: CryptoProtocol = Crypto()
@@ -301,17 +310,17 @@ class FeaturesViewModel {
                         } else {
                             logger.error("Failed encode features")
                         }
-                        delegate?.featuresFetchedSuccessfully(features: features, isRemote: true)
+                        stage { $0.featuresFetchedSuccessfully(features: features, isRemote: true) }
                     } else {
                         let error: SDKError = .failedEncryptedFeatures
-                        delegate?.featuresFetchFailed(error: error, isRemote: true)
+                        stage { $0.featuresFetchFailed(error: error, isRemote: true) }
                         occurredError = error
                         logger.error("Failed get features from encrypted features")
                         return
                     }
                 } else {
                     let error: SDKError = .failedMissingKey
-                    delegate?.featuresFetchFailed(error: error, isRemote: true)
+                    stage { $0.featuresFetchFailed(error: error, isRemote: true) }
                     occurredError = error
                     logger.error("Failed get encryption key or it's empty")
                     return
@@ -321,10 +330,10 @@ class FeaturesViewModel {
                     manager.saveContent(fileName: Constants.featureCache, content: featureData)
                     refreshExpiresAt()
                 }
-                delegate?.featuresFetchedSuccessfully(features: features, isRemote: true)
+                stage { $0.featuresFetchedSuccessfully(features: features, isRemote: true) }
             } else {
                 let error: SDKError = .failedMissingKey
-                delegate?.featuresFetchFailed(error: error, isRemote: true)
+                stage { $0.featuresFetchFailed(error: error, isRemote: true) }
                 occurredError = error
                 logger.error("Failed get encrypted features or it's empty")
                 return
@@ -341,10 +350,10 @@ class FeaturesViewModel {
                     } else {
                         logger.error("Failed encode saved groups")
                     }
-                    delegate?.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: true)
+                    stage { $0.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: true) }
                 } else {
                     let error: SDKError = .failedEncryptedSavedGroups
-                    delegate?.savedGroupsFetchFailed(error: .failedEncryptedSavedGroups, isRemote: true)
+                    stage { $0.savedGroupsFetchFailed(error: .failedEncryptedSavedGroups, isRemote: true) }
                     occurredError = error
                     // No return: the features are already applied, so the bandits still need theirs
                     logger.error("Failed get saved groups from encrypted saved groups")
@@ -353,15 +362,15 @@ class FeaturesViewModel {
                 if let savedGroupsData = try? JSONEncoder().encode(savedGroups) {
                     manager.saveContent(fileName: Constants.savedGroupsCache, content: savedGroupsData)
                 }
-                delegate?.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: true)
+                stage { $0.savedGroupsFetchedSuccessfully(savedGroups: savedGroups, isRemote: true) }
             } else {
                 // The payload carries no saved groups. Clear them like the bandits below, so a later
                 // launch doesn't pair these features with an earlier payload's groups.
                 manager.saveContent(fileName: Constants.savedGroupsCache, content: Data())
-                delegate?.savedGroupsCleared(isRemote: true)
+                stage { $0.savedGroupsCleared(isRemote: true) }
             }
 
-            applyInterleavings(from: jsonPetitions, isRemoteEval: isRemoteEval, occurredError: &occurredError)
+            applyInterleavings(from: jsonPetitions, isRemoteEval: isRemoteEval, occurredError: &occurredError, stage: stage)
 
             if let encryptedContextualBandits = jsonPetitions.encryptedContextualBandits, !encryptedContextualBandits.isEmpty {
                 let crypto = Crypto()
@@ -372,10 +381,10 @@ class FeaturesViewModel {
                     } else {
                         logger.error("Failed encode contextual bandits")
                     }
-                    delegate?.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: true)
+                    stage { $0.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: true) }
                 } else {
                     let error: SDKError = .failedEncryptedContextualBandits
-                    delegate?.contextualBanditsFetchFailed(error: error, isRemote: true)
+                    stage { $0.contextualBanditsFetchFailed(error: error, isRemote: true) }
                     occurredError = error
                     logger.error("Failed get contextual bandits from encrypted contextual bandits")
                     return
@@ -384,18 +393,18 @@ class FeaturesViewModel {
                 if let contextualBanditsData = try? JSONEncoder().encode(contextualBandits) {
                     manager.saveContent(fileName: Constants.contextualBanditsCache, content: contextualBanditsData)
                 }
-                delegate?.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: true)
+                stage { $0.contextualBanditsFetchedSuccessfully(contextualBandits: contextualBandits, isRemote: true) }
             } else {
                 // The payload carries no bandit definitions. Without this branch a previously cached
                 // definition would survive both in memory and on disk, and rules would keep bucketing
                 // on stale weights and a stale banditVersion instead of falling back to the aggregate
                 // weights, which is the documented behaviour for a missing reference.
                 manager.saveContent(fileName: Constants.contextualBanditsCache, content: Data())
-                delegate?.contextualBanditsCleared(isRemote: true)
+                stage { $0.contextualBanditsCleared(isRemote: true) }
             }
         } else {
             let error: SDKError = .failedParsedData
-            delegate?.featuresFetchFailed(error: .failedParsedData, isRemote: true)
+            stage { $0.featuresFetchFailed(error: .failedParsedData, isRemote: true) }
             occurredError = error
             logger.error("Failed get features data model")
             return
@@ -410,30 +419,58 @@ class FeaturesViewModel {
     /// remote-evaluation reply, which never carries them (proxy-eval returns only features and
     /// experiments): clearing on it would drop, on the first attribute change, the definitions a
     /// preloaded payload or the cache supplied. Encrypted ones that can't be opened are an error
-    /// and keep the previous definitions, as for saved groups. A section that isn't a JSON object
-    /// is treated as none: definitions are optional, and a malformed one must not cost the
-    /// features it arrived with.
-    private func applyInterleavings(from model: FeaturesDataModel, isRemoteEval: Bool, occurredError: inout SDKError?) {
+    /// and keep the previous definitions, as for saved groups. A section that isn't a JSON object,
+    /// encrypted or not, is treated as none: definitions are optional, and a malformed one must
+    /// not cost the features it arrived with.
+    private func applyInterleavings(from model: FeaturesDataModel, isRemoteEval: Bool, occurredError: inout SDKError?,
+                                    stage: (@escaping (FeaturesFlowDelegate) -> Void) -> Void) {
+        let interleavings: JSON?
+        // Cached as it arrived, so encrypted ones stay encrypted at rest
+        let cacheContent: Data?
         if let encryptedInterleavings = model.encryptedInterleavings, !encryptedInterleavings.isEmpty {
-            if let encryptionKey, !encryptionKey.isEmpty,
-               let interleavings = Crypto().getInterleavingsFromEncrypted(encryptedString: encryptedInterleavings, encryptionKey: encryptionKey),
-               interleavings.type == .dictionary {
-                if let data = encryptedInterleavings.data(using: .utf8) {
-                    manager.saveContent(fileName: Constants.interleavingsCache, content: data)
-                }
-                delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: true)
-            } else {
+            guard let encryptionKey, !encryptionKey.isEmpty,
+                  let decrypted = Crypto().getInterleavingsFromEncrypted(encryptedString: encryptedInterleavings, encryptionKey: encryptionKey) else {
                 occurredError = occurredError ?? .failedParsedEncryptedData
                 logger.error("Failed get interleavings from encrypted interleavings")
+                return
             }
-        } else if let interleavings = model.interleavings, interleavings.type == .dictionary {
-            if let data = try? JSONEncoder().encode(interleavings) {
-                manager.saveContent(fileName: Constants.interleavingsCache, content: data)
+            interleavings = decrypted
+            cacheContent = encryptedInterleavings.data(using: .utf8)
+        } else {
+            interleavings = model.interleavings
+            cacheContent = interleavings.flatMap { try? JSONEncoder().encode($0) }
+        }
+
+        if let interleavings, interleavings.type == .dictionary {
+            if let cacheContent {
+                manager.saveContent(fileName: Constants.interleavingsCache, content: cacheContent)
             }
-            delegate?.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: true)
+            stage { $0.interleavingsFetchedSuccessfully(interleavings: interleavings, isRemote: true) }
         } else if !isRemoteEval {
             manager.saveContent(fileName: Constants.interleavingsCache, content: Data())
-            delegate?.interleavingsCleared(isRemote: true)
+            stage { $0.interleavingsCleared(isRemote: true) }
         }
+    }
+
+    /// Makes the delegate calls a payload or a cache read staged, in order, under one hold of the
+    /// delegate's lock. Each section's update takes that lock on its own, so applied one by one an
+    /// `interleave` or evaluation in between would see the new features with the previous
+    /// payload's interleavings, saved groups or bandits: a new `$interleave:` flag drafting the old
+    /// experiment's rankers under its old tracking key. The sections are decrypted and cached
+    /// first, outside the lock, so evaluations don't wait on that.
+    private func applyStaged(_ staged: StagedUpdates) {
+        guard let delegate, !staged.calls.isEmpty else { return }
+        delegate.performLocked {
+            for call in staged.calls { call(delegate) }
+        }
+    }
+}
+
+/// The delegate calls one payload or cache read makes, collected to be made together.
+private final class StagedUpdates {
+    private(set) var calls: [(FeaturesFlowDelegate) -> Void] = []
+
+    func add(_ call: @escaping (FeaturesFlowDelegate) -> Void) {
+        calls.append(call)
     }
 }

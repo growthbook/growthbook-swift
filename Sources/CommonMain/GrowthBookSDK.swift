@@ -371,12 +371,10 @@ protocol GrowthBookProtocol: AnyObject {
                     && !(featuresModel.encryptedSavedGroups ?? "").isEmpty
                 contextualBanditsUnreadable = initialContextualBandits == nil
                     && !(featuresModel.encryptedContextualBandits ?? "").isEmpty
-                initialInterleavings = parsePreloadedInterleavings(
+                (initialInterleavings, interleavingsUnreadable) = parsePreloadedInterleavings(
                     from: featuresModel,
                     encryptionKey: growthBookBuilderModel.encryptionKey
                 )
-                interleavingsUnreadable = initialInterleavings == nil
-                    && !(featuresModel.encryptedInterleavings ?? "").isEmpty
                 if let interleavings = initialInterleavings {
                     if let encrypted = featuresModel.encryptedInterleavings, !encrypted.isEmpty {
                         interleavingsCacheContent = encrypted.data(using: .utf8)
@@ -500,20 +498,25 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     /// Extracts the `interleavings` section from a preloaded payload, decrypting it first when the
-    /// payload uses `encryptedInterleavings`. `nil` when there are none, the section isn't a JSON
-    /// object, or it can't be decrypted: interleaving then serves one ranker's list.
-    private func parsePreloadedInterleavings(from model: FeaturesDataModel, encryptionKey: String?) -> JSON? {
+    /// payload uses `encryptedInterleavings`. `interleavings` is `nil` when there are none, the
+    /// section isn't a JSON object (encrypted or not), or it can't be decrypted: interleaving then
+    /// serves one ranker's list. Only the last is `unreadable`, which keeps the cached definitions
+    /// rather than clearing them, as on the network path.
+    private func parsePreloadedInterleavings(from model: FeaturesDataModel, encryptionKey: String?)
+        -> (interleavings: JSON?, unreadable: Bool) {
+        let section: JSON?
         if let encrypted = model.encryptedInterleavings, !encrypted.isEmpty {
             guard let encryptionKey, !encryptionKey.isEmpty,
-                  let interleavings = Crypto().getInterleavingsFromEncrypted(encryptedString: encrypted, encryptionKey: encryptionKey),
-                  interleavings.type == .dictionary else {
+                  let decrypted = Crypto().getInterleavingsFromEncrypted(encryptedString: encrypted, encryptionKey: encryptionKey) else {
                 logger.error("Failed to decrypt interleavings from preloaded payload")
-                return nil
+                return (nil, true)
             }
-            return interleavings
+            section = decrypted
+        } else {
+            section = model.interleavings
         }
-        guard let interleavings = model.interleavings, interleavings.type == .dictionary else { return nil }
-        return interleavings
+        guard let section, section.type == .dictionary else { return (nil, false) }
+        return (section, false)
     }
 
     /// Extracts the `contextualBandits` section from a preloaded (offline-mode) payload, decrypting
@@ -799,11 +802,14 @@ protocol GrowthBookProtocol: AnyObject {
         }
         guard let definition, variations.count == 2 else { return serve(nil, .noExperiment) }
 
+        // The user the flag is evaluated for, read first: evaluating it calls plugins, which can
+        // change the attributes under this recursive lock, and the exposure must report the user
+        // the flag was evaluated for
+        let attributes = contextManager.getEvalContext().userContext.attributes
+        let hashValue = interleaveHashValue(attributes[definition.hashAttribute])
         // Evaluated like any other feature, so its targeting and coverage apply and it is reported
         // as feature usage, as in the reference SDK
         let flag = _evalFeature(id: InterleavingDefinition.featurePrefix + key).value ?? JSON.null
-        let attributes = contextManager.getEvalContext().userContext.attributes
-        let hashValue = interleaveHashValue(attributes[definition.hashAttribute])
 
         guard flag.type == .dictionary, jsTruthy(flag["interleave"]) else {
             // Without the hash attribute the flag's rule is skipped too, and the missing attribute
