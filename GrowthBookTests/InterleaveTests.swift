@@ -187,6 +187,37 @@ class InterleaveTests: XCTestCase {
                        "the fetched ones are cached for the next session")
     }
 
+    /// Once a payload was applied, a missing interleavings file is one being written or one that
+    /// failed to write, so a cache read must not clear the live definitions.
+    func testACacheReadAfterAPayloadKeepsTheDefinitionsWhenTheirFileIsMissing() {
+        let clientKey = "interleave-missing-file-after-payload"
+        let cache = DroppingCache(dropping: Constants.interleavingsCache, apiKey: clientKey)
+        cache.clearCache()
+        defer { cache.clearCache() }
+
+        let loaded = expectation(description: "loaded")
+        loaded.assertForOverFulfill = false
+        onRefresh = { loaded.fulfill() }
+        let sdk = GrowthBookBuilder(apiHost: testApiHost, clientKey: clientKey, attributes: ["id": "u1"],
+                                    trackingCallback: { _, _ in }, backgroundSync: false, ttlSeconds: 60)
+            .setRefreshHandler(refreshHandler: { [weak self] _ in self?.onRefresh() })
+            .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: Self.payload(), error: nil))
+            .setCachingManager(cachingManager: cache)
+            .initializer()
+        wait(for: [loaded], timeout: 2)
+        XCTAssertNil(cache.getContent(fileName: Constants.interleavingsCache), "the write was dropped")
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
+
+        // Fresh within the TTL, so this reads the cache only
+        let refreshed = expectation(description: "refreshed")
+        refreshed.assertForOverFulfill = false
+        onRefresh = { refreshed.fulfill() }
+        sdk.refreshCache()
+        wait(for: [refreshed], timeout: 2)
+
+        XCTAssertEqual(sdk.getInterleaveRankers(forKey: "search").count, 2)
+    }
+
     func testWithoutStableSessionANewPayloadReplacesTheDefinitions() {
         let clientKey = "interleave-replaced"
         let manager = CachingManager(apiKey: clientKey)
@@ -439,6 +470,21 @@ class InterleaveTests: XCTestCase {
         let iv = [UInt8]("0123456789abcdef".utf8)
         let cipher = try Crypto().encrypt(key: keyBytes, iv: iv, plainText: [UInt8](plainText.utf8))
         return "\(Data(iv).base64EncodedString()).\(Data(cipher).base64EncodedString())"
+    }
+
+    /// A cache whose writes of one file fail, as on a full disk: the write is dropped.
+    private final class DroppingCache: CachingManager {
+        private let dropped: String
+
+        init(dropping fileName: String, apiKey: String) {
+            dropped = fileName
+            super.init(apiKey: apiKey)
+        }
+
+        override func saveContent(fileName: String, content: Data) {
+            guard fileName != dropped else { return }
+            super.saveContent(fileName: fileName, content: content)
+        }
     }
 
     private final class EventRecorder: GrowthBookPlugin {

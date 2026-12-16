@@ -46,6 +46,10 @@ class FeaturesViewModel {
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
     private var latestRemoteEvalRequest = 0
+    /// Set once a fetched payload starts being applied, before any of it is cached. From then on
+    /// the cache read no longer takes a missing interleavings file for a payload without them.
+    /// Read and written only inside `delegate.performLocked`.
+    private var hasAppliedPayload = false
     
     init(delegate: FeaturesFlowDelegate, dataSource: FeaturesDataSource, cachingManager: CachingLayer, ttlSeconds: Int, preloadedFeatures: Features? = nil) {
         self.delegate = delegate
@@ -190,7 +194,15 @@ class FeaturesViewModel {
             // Features cached without an interleavings file, as an SDK from before interleaving
             // left them, came from a payload with none: report that, so stableSession locks the
             // session's interleavings with these features rather than taking the next payload's.
-            delegate?.interleavingsCleared(isRemote: false)
+            // Only until this process applies a payload: after that a missing file is one being
+            // written right now, or one that failed to write, and clearing would drop live
+            // definitions. Checked and cleared under the lock that `prepareFeaturesData` sets
+            // the flag under, so a payload can't start in between.
+            performLocked {
+                if !hasAppliedPayload {
+                    delegate?.interleavingsCleared(isRemote: false)
+                }
+            }
         }
         return occurredError
     }
@@ -276,6 +288,8 @@ class FeaturesViewModel {
 
         let decoder = JSONDecoder()
         if let jsonPetitions = try? decoder.decode(FeaturesDataModel.self, from: data) {
+            // Before the features are cached: see fetchCachedFeatures' missing interleavings file
+            performLocked { hasAppliedPayload = true }
             delegate?.featuresAPIModelSuccessfully(model: jsonPetitions)
             if let encryptedString = jsonPetitions.encryptedFeatures {
                 if let encryptionKey = encryptionKey, !encryptionKey.isEmpty {
