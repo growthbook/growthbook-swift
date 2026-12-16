@@ -160,6 +160,22 @@ protocol GrowthBookProtocol: AnyObject {
         self.ttlSeconds = ttlSeconds
     }
 
+    /// Polls the features endpoint every `seconds` instead of relying on a live stream.
+    ///
+    /// The case for it is a host where SSE never connects: a proxy or firewall that blocks the
+    /// stream leaves a `backgroundSync` client with no updates at all, and nothing reports that.
+    /// Enabling both is safe: polling runs only while the stream is not open.
+    ///
+    /// Nothing starts on its own. Call `startPolling()` when the app is in the foreground and
+    /// `stopPolling()` when it leaves, so a background timer does not spend battery on requests
+    /// the system will suspend anyway.
+    ///
+    /// - Parameter seconds: interval between refreshes. Zero or less leaves polling off.
+    @objc public func setPollingInterval(seconds: TimeInterval) -> GrowthBookBuilder {
+        growthBookBuilderModel.pollingInterval = seconds
+        return self
+    }
+
     /// Set Refresh Handler - Will be called when cache is refreshed
     /// - Parameter refreshHandler: CacheRefreshHandler
     /// - Returns: GrowthBookBuilder
@@ -457,7 +473,8 @@ protocol GrowthBookProtocol: AnyObject {
         let preloadedFeatures: Features? = hasPreloadedPayload ? initialFeatures : nil
         return GrowthBookSDK(contextManager: contextManager, refreshHandler: refreshHandler, logLevel: growthBookBuilderModel.logLevel, networkDispatcher: networkDispatcher, features: preloadedFeatures, cachingManager: cachingManager, ttlSeconds: ttlSeconds,
                              preloadedSavedGroupsUnreadable: savedGroupsUnreadable,
-                             preloadedContextualBanditsUnreadable: contextualBanditsUnreadable)
+                             preloadedContextualBanditsUnreadable: contextualBanditsUnreadable,
+                             pollingInterval: growthBookBuilderModel.pollingInterval)
     }
 
     /// Extracts the `contextualBandits` section from a preloaded (offline-mode) payload, decrypting
@@ -528,6 +545,8 @@ protocol GrowthBookProtocol: AnyObject {
     private var appSavedGroups: JSON?
     private var evalContext: EvalContext? = nil
     private var ttlSeconds: Int
+    /// Interval configured with `setPollingInterval`; nil disables `startPolling()`.
+    private let pollingInterval: TimeInterval?
     var cachingManager: CachingLayer
 
     private let lock = NSRecursiveLock()
@@ -619,13 +638,15 @@ protocol GrowthBookProtocol: AnyObject {
          ttlSeconds: Int,
          preloadedSavedGroupsUnreadable: Bool = false,
          preloadedContextualBanditsUnreadable: Bool = false,
-         appSavedGroups: JSON? = nil) {
+         appSavedGroups: JSON? = nil,
+         pollingInterval: TimeInterval? = nil) {
         self.contextManager = contextManager
         self.refreshHandler = refreshHandler
         self.networkDispatcher = networkDispatcher
         self.appSavedGroups = appSavedGroups
         self.cachingManager = cachingManager
         self.ttlSeconds = ttlSeconds
+        self.pollingInterval = pollingInterval
         super.init()
 
         // Saved groups and bandits lock with the features they arrived with: only when the
@@ -759,17 +780,104 @@ protocol GrowthBookProtocol: AnyObject {
     }
 
     /// `refreshCache()` with an outcome handler for the caller that started it. Public callers
-    /// pass nil and keep using `refreshHandler`; the async wrapper passes a completion so it is
-    /// resumed by its own fetch rather than by whichever refresh finishes first.
-    private func performRefresh(completion: ((SDKError?) -> Void)?) {
+    /// pass nil and keep using `refreshHandler`; the async wrapper and the poll loop pass a
+    /// completion so they are resumed by their own fetch rather than by whichever refresh finishes
+    /// first. The single place that decides what a refresh *is*, so a manual refresh, an async
+    /// one and a poll round can't drift apart.
+    /// - Parameter force: fetch even while the cache is fresh. The poll loop sets it.
+    private func performRefresh(force: Bool = false, completion: ((SDKError?) -> Void)?) {
         withLock {
             let globalConfig = contextManager.getGlobalConfig()
             if globalConfig.remoteEval {
-                fetchRemoteEval(force: false, completion: completion)
+                fetchRemoteEval(force: force, completion: completion)
             } else {
-                featureVM.fetchFeatures(apiUrl: contextManager.getFeaturesURL(), completion: completion)
+                featureVM.fetchFeatures(apiUrl: contextManager.getFeaturesURL(), force: force, completion: completion)
             }
         }
+    }
+
+    /// Starts polling the features endpoint at the interval given to `setPollingInterval`.
+    ///
+    /// Tie this to the app's foreground lifecycle and call `stopPolling()` when it leaves, so the
+    /// timer does not spend battery on requests the system will suspend anyway.
+    ///
+    /// Polling and streaming never run together — both refresh from the same endpoint, and the
+    /// stream is the cheaper of the two — but configuring streaming does not rule polling out: a
+    /// stream that is never delivered is exactly why polling exists. The loop runs whenever the
+    /// stream is not open. A stream that opens pauses it; one that drops, for good or only until it
+    /// reconnects, resumes it. `stopPolling()` ends polling whether it is running or paused, and
+    /// leaves the stream alone.
+    ///
+    /// - Returns: whether a loop started now. False, with a log line, when no interval is
+    ///   configured, there is no `apiHost` and `clientKey` to poll, or a loop is already
+    ///   running — and when the stream is open, in which case the request is kept and polling
+    ///   starts by itself if the stream drops.
+    @discardableResult
+    @objc public func startPolling() -> Bool {
+        withLock {
+            guard let interval = pollingInterval, interval > 0 else {
+                logger.info("startPolling ignored — no polling interval configured")
+                return false
+            }
+            let globalConfig = contextManager.getGlobalConfig()
+            // Refused up front rather than left to fail: every round would end in
+            // `.invalidAPIURL`, backing off and reporting it to `refreshHandler` for the whole
+            // session. The host and key are fixed at init, so nothing can make this work later.
+            guard globalConfig.apiHost != nil, globalConfig.clientKey != nil else {
+                logger.warning("startPolling ignored — no apiHost and clientKey to poll")
+                return false
+            }
+            if globalConfig.stableSession {
+                if globalConfig.remoteEval {
+                    // `fetchRemoteEval` returns at once for an established session, so every round
+                    // is a no-op. Not refused: a session whose first fetch failed is not
+                    // established yet, and a round can still establish it.
+                    logger.warning("startPolling under stableSession with remoteEval: rounds are skipped once the session is established")
+                } else {
+                    // Each round still downloads and caches the payload for the next session, but
+                    // none of it is applied to this one — likely not what was meant.
+                    logger.warning("startPolling under stableSession: rounds are cached for the next session but not applied to this one")
+                }
+            }
+            let started = featureVM.startPolling(interval: interval) { [weak self] completion in
+                guard let self else { return completion(nil) }
+                self.withLock {
+                    // Checked under the SDK lock, which `stopPolling()` holds: a timer that fired
+                    // while a stop was in progress sends nothing once that stop has returned.
+                    guard self.featureVM.isPollingRequested else { return completion(nil) }
+                    // Forced: the interval the caller configured is the interval they asked for,
+                    // and one shorter than `ttlSeconds` would otherwise send nothing. A forced
+                    // fetch skips the up-front disk cache read; a 304 or a failed round still
+                    // re-reads the cache, as any refresh does.
+                    self.performRefresh(force: true, completion: completion)
+                }
+            }
+            if !started {
+                if featureVM.isStreamOpen {
+                    logger.info("startPolling deferred — the stream is open; polling starts if it drops")
+                } else {
+                    logger.info("startPolling ignored — polling is already running")
+                }
+            }
+            return started
+        }
+    }
+
+    /// Stops the poll loop, and keeps a dropping stream from starting it again. Safe to call when
+    /// not polling.
+    @objc public func stopPolling() {
+        withLock { featureVM.stopPolling() }
+    }
+
+    /// Whether a poll loop is currently running.
+    ///
+    /// False both when polling is stopped and when an open stream has it paused, and only the
+    /// first needs `startPolling()` again. On returning to the foreground there is no need to tell
+    /// them apart: call `startPolling()` either way. It starts a stopped loop, and for a paused one
+    /// it only logs and returns false — the request is kept and the loop comes back when the
+    /// stream drops.
+    @objc public var isPolling: Bool {
+        withLock { featureVM.isPolling }
     }
 
     /// Asynchronously refresh the feature cache.

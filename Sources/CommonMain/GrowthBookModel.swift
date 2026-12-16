@@ -43,6 +43,8 @@ public struct GrowthBookModel {
     public var plugins: [GrowthBookPlugin] = []
     /// The ids of the remote saved groups the user is in, or nil while unresolved.
     public var remoteGroupIds: [String]? = nil
+    /// Interval for `startPolling()`, in seconds. nil (or zero or less) leaves polling off.
+    public var pollingInterval: TimeInterval? = nil
 
     /// Initialize GrowthBookModel.
     ///
@@ -66,6 +68,7 @@ public struct GrowthBookModel {
     ///   - apiRequestHeaders: Additional API request headers.
     ///   - streamingHostRequestHeaders: Additional streaming host request headers.
     ///   - forcedFeatureValues: Forced feature **values**.
+    ///   - pollingInterval: Interval for `startPolling()`, in seconds. nil leaves polling off.
     public init(
         apiHost: String? = nil,
         streamingHost: String? = nil,
@@ -85,7 +88,8 @@ public struct GrowthBookModel {
         remoteEval: Bool = false,
         apiRequestHeaders: [String: String]? = nil,
         streamingHostRequestHeaders: [String: String]? = nil,
-        forcedFeatureValues: JSON? = nil
+        forcedFeatureValues: JSON? = nil,
+        pollingInterval: TimeInterval? = nil
     ) {
         self.apiHost = apiHost
         self.streamingHost = streamingHost
@@ -106,5 +110,6 @@ public struct GrowthBookModel {
         self.apiRequestHeaders = apiRequestHeaders
         self.streamingHostRequestHeaders = streamingHostRequestHeaders
         self.forcedFeatureValues = forcedFeatureValues
+        self.pollingInterval = pollingInterval
     }
 }

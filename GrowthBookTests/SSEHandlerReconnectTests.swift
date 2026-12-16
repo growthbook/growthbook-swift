@@ -159,6 +159,42 @@ final class SSEHandlerReconnectTests: XCTestCase {
                            didReceive: Data(text.utf8))
     }
 
+    /// Only a 200 opens the stream. A 401 or a proxy's 502 is an answer, not a stream, and the
+    /// error page it carries must not be read as events.
+    func testARejectedResponseDoesNotMarkTheStreamConnected() {
+        var received = false
+        handler.addEventListener(event: "features") { _, _, _ in received = true }
+
+        for statusCode in [401, 502] {
+            handler.connectionStatus = .connecting
+            deliverResponse(statusCode: statusCode, to: handler)
+            XCTAssertEqual(handler.connectionStatus, .connecting, "HTTP \(statusCode) is not an open stream")
+
+            deliver("event: features\ndata: {}\n\n", to: handler)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertFalse(received, "A rejected response's body reached the event listeners")
+
+        deliverResponse(statusCode: 200, to: handler)
+        XCTAssertEqual(handler.connectionStatus, .connected)
+        handler.disconnect()
+    }
+
+    /// A stream that ended is not connected, whether or not it is coming back.
+    func testAFinishedStreamIsNoLongerConnected() {
+        handler.onDisconnect { _, _, _ in }
+
+        handler.connectionStatus = .connecting   // as connect() leaves it
+        deliverResponse(statusCode: 200, to: handler)
+        handler.handleStreamCompletion(statusCode: 200, error: nil)
+        XCTAssertEqual(handler.connectionStatus, .connecting, "Waiting out the backoff, not connected")
+
+        deliverResponse(statusCode: 200, to: handler)
+        handler.handleStreamCompletion(statusCode: 401, error: nil)
+        XCTAssertEqual(handler.connectionStatus, .disconnected, "A terminal status ends it")
+        handler.disconnect()
+    }
+
     /// A server stuck on 503 answers every attempt. Resetting on the answer pinned the delay at
     /// its first value, so the retry that is meant to back off ran about once a second for as long
     /// as the outage lasted.
@@ -322,6 +358,73 @@ final class SSEHandlerReconnectTests: XCTestCase {
         handler.handleStreamCompletion(statusCode: nil, error: cancelledError())
 
         XCTAssertEqual(handler.retryCount, 0, "disconnect() must not schedule a reconnect")
+        XCTAssertEqual(handler.connectionStatus, .disconnected)
+    }
+
+    /// A `disconnect()` that lands while a completion is being handled — after the completion
+    /// read the status, before its reconnect fires — must still stop the reconnect. Here the
+    /// completion's own status write is replayed after the disconnect, which is the interleaving
+    /// that used to bring a torn-down stream back.
+    func testADisconnectDuringACompletionStopsTheReconnect() {
+        final class RecordingHandler: SSEHandler {
+            var connects = 0
+            override func connect(lastEventId: String? = nil) { connects += 1 }
+        }
+        let recording = RecordingHandler(url: URL(string: "https://example.com/events")!)
+        recording.retryTime = 10
+        recording.connectionStatus = .connected
+
+        recording.handleStreamCompletion(statusCode: nil, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        recording.disconnect()
+        recording.connectionStatus = .connecting   // the completion's write, landing after disconnect()
+
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(recording.connects, 0, "a disconnected handler must not dial the host again")
+    }
+
+    /// A response that lands after `disconnect()` — the task is cancelled, but its response was
+    /// already on the delegate queue — must not report the torn-down stream as open. It used to
+    /// set `.connected` and fire `onConnect`, which pauses polling for a stream that is gone.
+    func testAResponseAfterDisconnectDoesNotReopenTheStream() {
+        var opened = false
+        handler.onConnect { opened = true }
+        handler.connectionStatus = .connecting
+        handler.disconnect()
+
+        deliverResponse(statusCode: 200, to: handler)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        XCTAssertEqual(handler.connectionStatus, .disconnected)
+        XCTAssertFalse(opened, "onConnect fired for a disconnected stream")
+    }
+
+    /// A `disconnect()` from another thread can land between a reconnect's check and the session
+    /// it opens, cancelling only the old session. The reconnect checks again afterwards and undoes
+    /// itself — here `connect()` replays that interleaving.
+    func testADisconnectDuringAReconnectIsNotUndone() {
+        final class DisconnectedMidConnect: SSEHandler {
+            override func connect(lastEventId: String? = nil) {
+                disconnect()                     // lands after the check, before the new session
+                connectionStatus = .connecting   // what connect() then writes
+            }
+        }
+        let handler = DisconnectedMidConnect(url: URL(string: "https://example.com/events")!)
+        handler.retryTime = 10
+        handler.connectionStatus = .connected
+
+        handler.handleStreamCompletion(statusCode: nil, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        XCTAssertEqual(handler.connectionStatus, .disconnected, "the reconnect undid a disconnect()")
+    }
+
+    /// A cancelled task is not reconnected, so it is not connected either.
+    func testACancelledStreamIsDisconnected() {
+        handler.onDisconnect { _, _, _ in }
+        handler.connectionStatus = .connected
+
+        handler.handleStreamCompletion(statusCode: nil, error: cancelledError())
+
         XCTAssertEqual(handler.connectionStatus, .disconnected)
     }
 
