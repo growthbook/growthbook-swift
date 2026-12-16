@@ -1265,20 +1265,20 @@ protocol GrowthBookProtocol: AnyObject {
     @objc public func setTrackingCallback(_ trackingCallback: @escaping TrackingCallback) {
         // Held exposures are delivered after the lock is released: the app's sink may hop to
         // another thread that is itself waiting on the SDK — a `DispatchQueue.main.sync` while the
-        // main thread evaluates — and holding the lock across a batch would deadlock it. The sink
-        // is installed only once the buffer is drained, so exposures evaluated meanwhile are held
-        // behind the batch and delivered in order, never concurrently with it.
+        // main thread evaluates — and holding the lock across the delivery would deadlock it. The
+        // sink is installed only once the buffer is drained, so exposures evaluated meanwhile are
+        // held behind the ones being delivered and go out in order, never concurrently with them.
+        // They are taken one at a time, so a user change or a discard during a delivery still
+        // reaches the rest.
         //
         // One call delivers at a time. A call made while another is delivering — consent and login
         // completing on different threads, or the sink itself calling this — returns at once and
-        // hands its sink to the one delivering, which uses it from the next batch on and installs
+        // hands its sink to the one delivering, which uses it from the next exposure on and installs
         // it. Without that, the earlier call finished last and installed its own sink over the
         // newer one, and the two sinks were called concurrently meanwhile.
         guard withLock({ contextManager.requestTrackingClosure(trackingCallback) }) else { return }
-        while let batch = withLock({ contextManager.nextHeldExposureBatch() }) {
-            for (experiment, result) in batch.held {
-                batch.sink(experiment, result)
-            }
+        while let next = withLock({ contextManager.nextHeldExposure() }) {
+            next.sink(next.experiment, next.result)
         }
     }
 

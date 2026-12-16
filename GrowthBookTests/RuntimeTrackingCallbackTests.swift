@@ -407,6 +407,38 @@ class RuntimeTrackingCallbackTests: XCTestCase {
         XCTAssertEqual(sink.count, 0, "user-1's exposure reached the sink user-2 consented to")
     }
 
+    /// A user change made while the held exposures are being delivered — here by the sink itself,
+    /// on its first call — reaches the ones not delivered yet. Taken out of the buffer as one
+    /// batch, they went out with the previous user's id.
+    func testAUserChangeDuringDeliveryStopsTheRest() {
+        let sdk = makeSDK()
+        var delivered: [String] = []
+
+        runExperiment(sdk, key: "first-\(UUID().uuidString)")
+        runExperiment(sdk, key: "second-\(UUID().uuidString)")
+
+        sdk.setTrackingCallback { experiment, _ in
+            delivered.append(experiment.key)
+            sdk.setAttributes(attributes: ["id": "user-2"])   // logout, then the next user logs in
+        }
+        XCTAssertEqual(delivered.count, 1, "user-1's second exposure went out after the switch to user-2")
+    }
+
+    /// The same for `discardHeldExposures()` called during the delivery.
+    func testADiscardDuringDeliveryStopsTheRest() {
+        let sdk = makeSDK()
+        var delivered = 0
+
+        runExperiment(sdk, key: "first-\(UUID().uuidString)")
+        runExperiment(sdk, key: "second-\(UUID().uuidString)")
+
+        sdk.setTrackingCallback { _, _ in
+            delivered += 1
+            sdk.discardHeldExposures()
+        }
+        XCTAssertEqual(delivered, 1, "an exposure was delivered after it had been discarded")
+    }
+
     /// ...but an attribute change that keeps the user — a new property for the same id — keeps
     /// their held exposures.
     func testTheSameUsersHeldExposuresSurviveAnAttributeChange() {

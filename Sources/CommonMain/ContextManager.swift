@@ -184,30 +184,37 @@ import Foundation
     deferredOrder = kept
   }
 
-  /// Takes the held exposures out of the buffer, oldest first — or, when nothing is held, installs
-  /// `sink` in the same step, so an exposure can't be held between the check and the install.
-  /// Exposures of a user other than the current one are dropped rather than delivered: the sink
-  /// is installed on the current user's consent, which says nothing about anyone else's.
-  private func takeDeferredExposures(orInstall sink: @escaping (Experiment, ExperimentResult) -> Void) -> [(Experiment, ExperimentResult)] {
+  /// Takes the oldest held exposure out of the buffer — or, when nothing is held, installs `sink`
+  /// in the same step, so an exposure can't be held between the check and the install. Exposures
+  /// of a user other than the current one are dropped rather than delivered: the sink is
+  /// installed on the current user's consent, which says nothing about anyone else's.
+  ///
+  /// One at a time rather than the whole buffer, so that whatever happens while the previous one
+  /// is being delivered still applies to the rest: the sink switching the user, a logout on
+  /// another thread, or `discardHeldExposures()`. Taken as a batch, the remaining exposures were
+  /// already out of the buffer, where neither could reach them, and went out with the previous
+  /// user's id.
+  private func takeDeferredExposure(orInstall sink: @escaping (Experiment, ExperimentResult) -> Void) -> (Experiment, ExperimentResult)? {
     let attributes = evalData.evaluationAttributes
     deferredLock.lock(); defer { deferredLock.unlock() }
-    dropOtherUsersExposuresLocked(attributes: attributes)
-    guard !deferredOrder.isEmpty else {
-      trackingClosureOverride = sink
-      return []
+    // Only the head is checked: filtering the whole buffer on every call made delivering a full
+    // one quadratic. Another user's exposures further back are dropped when they reach the head,
+    // and `setAttributes` drops them from the whole buffer anyway.
+    while !deferredOrder.isEmpty {
+      guard let held = deferredExposures.removeValue(forKey: deferredOrder.removeFirst()) else { continue }
+      if Self.belongsToCurrentUser(held.1, attributes: attributes) { return held }
     }
-    let held = deferredOrder.compactMap { deferredExposures[$0] }
-    deferredExposures = [:]
-    deferredOrder = []
+    trackingClosureOverride = sink
+    // An empty buffer can fill and evict again; that should be reported again too.
     warnedDeferredEviction = false
-    return held
+    return nil
   }
 
   /// Asks for `closure` to become the tracking sink. Call under the SDK lock.
   ///
   /// - Returns: whether the caller should deliver the held exposures, by calling
-  ///   `nextHeldExposureBatch()` until it returns nil. False when another call is already
-  ///   delivering: that one picks `closure` up — for its next batch, and as the sink it installs —
+  ///   `nextHeldExposure()` until it returns nil. False when another call is already
+  ///   delivering: that one picks `closure` up — for the next exposure it delivers, and as the sink it installs —
   ///   so the newest call wins and only one thread ever delivers. Blocking this call until the
   ///   other finished instead would deadlock an app whose sink hops to a thread making this call.
   func requestTrackingClosure(_ closure: @escaping (Experiment, ExperimentResult) -> Void) -> Bool {
@@ -217,13 +224,13 @@ import Foundation
     return true
   }
 
-  /// The next batch of held exposures and the sink to deliver them to, oldest first, for the
-  /// caller to deliver once it has released the SDK lock. Nil once nothing is held, at which point
-  /// the newest requested sink is installed. Call under the SDK lock.
+  /// The oldest held exposure and the sink to deliver it to, for the caller to deliver once it
+  /// has released the SDK lock. Nil once nothing is held, at which point the newest requested
+  /// sink is installed. Call under the SDK lock.
   ///
   /// The sink is installed only when the buffer is empty. Until then exposures keep being held,
-  /// so one evaluated on another thread while a batch is being delivered joins the buffer behind
-  /// it rather than reaching the sink first, and the SDK never calls the sink from two threads at
+  /// so one evaluated on another thread during the delivery joins the buffer behind the others
+  /// rather than reaching the sink first, and the SDK never calls the sink from two threads at
   /// once — every other call it makes happens under the SDK lock. A closure the app took from
   /// `getGBContext()` runs wherever the app calls it, as it always has.
   ///
@@ -238,10 +245,9 @@ import Foundation
   /// The cache is dropped defensively. Today every evaluation calls `syncFromEvaluation`, which
   /// invalidates it anyway, so no test can tell the difference — but that makes the correctness of
   /// this setter depend on an unrelated method, which is not a property worth relying on.
-  func nextHeldExposureBatch() -> (sink: (Experiment, ExperimentResult) -> Void, held: [(Experiment, ExperimentResult)])? {
+  func nextHeldExposure() -> (sink: (Experiment, ExperimentResult) -> Void, experiment: Experiment, result: ExperimentResult)? {
     guard let sink = pendingTrackingClosure else { return nil }
-    let held = takeDeferredExposures(orInstall: sink)
-    guard held.isEmpty else { return (sink, held) }
+    if let (experiment, result) = takeDeferredExposure(orInstall: sink) { return (sink, experiment, result) }
     pendingTrackingClosure = nil
     deliveringHeldExposures = false
     invalidateCache()
