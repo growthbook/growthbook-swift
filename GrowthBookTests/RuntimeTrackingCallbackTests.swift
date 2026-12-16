@@ -41,13 +41,10 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
     /// Runs an experiment and returns its result.
     ///
-    /// Most calls need their own key: `ExperimentHelper.shared` dedupes tracked exposures in a
-    /// process-wide set, so reusing one across tests would silence the callback and the assertion
-    /// would be measuring the dedup rather than the sink.
-    ///
-    /// That silencing is not only a test artefact — it is what a real app hits when its sink
-    /// arrives after consent, which is why the cases below deliberately reuse a key instead of
-    /// stepping around it.
+    /// Within one SDK instance a reused key is deduped: the exposure is already in the instance's
+    /// history, so it never reaches the sink again. That is what a real app hits when its sink
+    /// arrives after consent, which is why the cases below deliberately reuse a key where it
+    /// matters and use fresh ones elsewhere.
     @discardableResult
     private func runExperiment(_ sdk: GrowthBookSDK, key: String) -> ExperimentResult {
         sdk.run(experiment: Experiment(key: key, variations: [0, 1]))
@@ -128,6 +125,22 @@ class RuntimeTrackingCallbackTests: XCTestCase {
 
         sdk.setTrackingCallback(sink.record)
         XCTAssertEqual(sink.count, 2)
+    }
+
+    /// The buffer is keyed like the dedup history, field by field. Joined into one string, user
+    /// `12` in experiment `x` (hashed on `id`) and user `d1` in experiment `2x` (hashed on `i`) both
+    /// read `id12x0`, so the second exposure overwrote the first while held and only one arrived.
+    func testHeldExposuresWhoseJoinedKeysCollideAreBothDelivered() {
+        let sdk = makeSDK()
+        sdk.setAttributes(attributes: ["id": "12", "i": "d1"])
+        let sink = Sink()
+
+        // Weights [1, 0] put everyone in variation 0, so both keys end in `0`.
+        sdk.run(experiment: Experiment(key: "x", variations: [0, 1], hashAttribute: "id", weights: [1, 0]))
+        sdk.run(experiment: Experiment(key: "2x", variations: [0, 1], hashAttribute: "i", weights: [1, 0]))
+
+        sdk.setTrackingCallback(sink.record)
+        XCTAssertEqual(sink.recorded, ["x", "2x"])
     }
 
     /// Held exposures arrive in the order they happened, as with the reference SDK's `Map`. A sink
