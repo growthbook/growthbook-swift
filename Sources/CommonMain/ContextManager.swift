@@ -35,6 +35,12 @@ import Foundation
   private var evalData: EvaluationData
   private var cachedEvalContext: EvalContext?
 
+  /// Exposures already reported by this SDK instance. Owned here rather than by `GlobalConfig`:
+  /// it is mutable runtime state, and a `GlobalConfig` can be built publicly and handed to two
+  /// managers, which would share it again. One per manager, so one per SDK instance, and it
+  /// outlives every evaluation context the manager builds.
+  let experimentHelper = ExperimentHelper()
+
   /// Initializes a new ContextManager with global configuration and evaluation data.
   ///
   /// - Parameters:
@@ -63,15 +69,16 @@ import Foundation
 
   /// Exposures that happened while no sink was installed, keyed by their dedup key.
   ///
-  /// The reference SDK keeps the same shape, a `Map` keyed by `getExperimentDedupeKey`. Today a
+  /// The reference SDK keeps the same shape, a `Map` keyed by `getExperimentDedupeKey` (here an
+  /// `ExperimentHelper.ExposureKey`, the dedup history's own key — see there). Today a
   /// duplicate never reaches it — the tracking closure runs only when the dedup history sees an
   /// exposure for the first time — but keying it bounds the memory by distinct exposures rather
   /// than evaluations, and guards against a future second caller.
-  private var deferredExposures: [String: (Experiment, ExperimentResult)] = [:]
+  private var deferredExposures: [ExperimentHelper.ExposureKey: (Experiment, ExperimentResult)] = [:]
   /// The keys of `deferredExposures` in the order they were held. A dictionary alone would
   /// deliver them in arbitrary order; the reference SDK's `Map` keeps insertion order, and a sink
   /// that timestamps on receipt would otherwise get the sequence shuffled.
-  private var deferredOrder: [String] = []
+  private var deferredOrder: [ExperimentHelper.ExposureKey] = []
   /// Upper bound on `deferredExposures`. With no sink ever installed the buffer would otherwise
   /// grow with every distinct user × experiment × variation for the life of the instance. Past
   /// the bound the oldest exposure is dropped: a sink that arrives that late is unlikely to want
@@ -395,7 +402,8 @@ import Foundation
       isQaMode: globalConfig.isQaMode,
       url: evalData.url,
       trackingClosure: effectiveTrackingClosure,
-      pluginRegistry: globalConfig.pluginRegistry
+      pluginRegistry: globalConfig.pluginRegistry,
+      experimentHelper: experimentHelper
     )
     
     // GlobalContext is created from evalData.features, evalData.savedGroups and
