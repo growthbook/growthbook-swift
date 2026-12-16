@@ -7,6 +7,11 @@ class FeaturesViewModelExtendedTests: XCTestCase {
 
     private class Capture: FeaturesFlowDelegate {
 
+        /// A real recursive lock, like the SDK's, so the view model's guarded state can be read
+        /// from the test thread.
+        private let lock = NSRecursiveLock()
+        func performLocked(_ body: () -> Void) { lock.lock(); defer { lock.unlock() }; body() }
+
         var successCount = 0
         var failCount = 0
         var savedGroupsCount = 0
@@ -41,9 +46,11 @@ class FeaturesViewModelExtendedTests: XCTestCase {
         var featuresUpdateIsCompleteCallCount = 0
         var featuresUpdateIsCompleteArguments: [(error: GrowthBook.SDKError?, isRemote: Bool)] = []
 
+        var onComplete: (() -> Void)?
         func featuresUpdateIsComplete(error: GrowthBook.SDKError?, isRemote: Bool) {
             featuresUpdateIsCompleteArguments += [(error, isRemote)]
             featuresUpdateIsCompleteCallCount += 1
+            onComplete?()
         }
     }
 
@@ -121,11 +128,185 @@ class FeaturesViewModelExtendedTests: XCTestCase {
     func testFetchFeaturesRemoteEvalFailure() {
         let capture = Capture()
         let vm = makeVM(error: SDKError.failedToFetchData, delegate: capture, ttlSeconds: 0)
+        vm.maxRetryAttempts = 0  // disable retry so failure is immediate in this test
         vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true)
         XCTAssertGreaterThan(capture.failCount, 0)
         XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1)
-        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments[0].error?.code, .failedToLoadData)
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments[0].error?.code, .failedToFetchData,
+                       "Same error as the GET path; it used to be a bare .failedToLoadData")
         XCTAssertTrue(capture.featuresUpdateIsCompleteArguments[0].isRemote)
+    }
+
+    // MARK: - remoteEval retry
+
+    private func makeRemoteEvalVM(client: MockNetworkClient, delegate: FeaturesFlowDelegate, apiKey: String = UUID().uuidString) -> FeaturesViewModel {
+        let manager = CachingManager(apiKey: apiKey)
+        manager.clearCache()
+        let vm = FeaturesViewModel(delegate: delegate,
+                                   dataSource: FeaturesDataSource(dispatcher: client),
+                                   cachingManager: manager,
+                                   ttlSeconds: 60)
+        vm.initialRetryDelay = 0.01
+        return vm
+    }
+
+    func testRemoteEvalRetriesTransientFailureThenSucceeds() {
+        let capture = Capture()
+        let client = ScriptedPostClient(failures: [httpError(503), urlError(NSURLErrorTimedOut)])
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+        let done = expectation(description: "refresh completes")
+        capture.onComplete = { done.fulfill() }
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)
+
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(client.postCount, 3, "two failures, then the successful attempt")
+        XCTAssertEqual(capture.successCount, 1)
+        XCTAssertNil(capture.featuresUpdateIsCompleteArguments.last?.error)
+    }
+
+    /// Exhausted retries report the transport error, and do not re-read the cache: it holds the
+    /// last successful evaluation, made for inputs the caller may have just changed.
+    func testRemoteEvalExhaustedRetriesReportErrorWithoutReadingCache() throws {
+        let capture = Capture()
+        let apiKey = UUID().uuidString
+        let client = ScriptedPostClient(failures: Array(repeating: httpError(503), count: 10))
+        let vm = makeRemoteEvalVM(client: client, delegate: capture, apiKey: apiKey)
+        vm.maxRetryAttempts = 2
+        let cached = try JSONEncoder().encode(CachedFeaturesEnvelope(features: ["old": Feature(json: ["defaultValue": true])],
+                                                                     cachedAt: Date().timeIntervalSince1970))
+        CachingManager(apiKey: apiKey).saveContent(fileName: Constants.featureCache, content: cached)
+        let done = expectation(description: "refresh completes")
+        capture.onComplete = { done.fulfill() }
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)
+
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(client.postCount, 3, "the first attempt plus maxRetryAttempts")
+        XCTAssertEqual(capture.successCount, 0, "the cached evaluation must not be applied")
+        let error = capture.featuresUpdateIsCompleteArguments.last?.error
+        XCTAssertEqual(error?.code, .failedToFetchData)
+        XCTAssertEqual((error?.underlying as NSError?)?.code, 503)
+    }
+
+    func testRemoteEvalPermanentFailureIsNotRetried() {
+        let capture = Capture()
+        let client = ScriptedPostClient(failures: [httpError(401)])
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)
+
+        XCTAssertEqual(client.postCount, 1)
+        XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1,
+                       "A permanent failure must complete the refresh on the first attempt")
+        // A behaviour change: every remote-eval failure, including a permanent one like this,
+        // reports `.failedToFetchData(underlying)` rather than a bare `.failedToLoadData`.
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.first?.error?.code, .failedToFetchData)
+        XCTAssertEqual((capture.featuresUpdateIsCompleteArguments.first?.error?.underlying as NSError?)?.code, 401)
+    }
+
+    /// An abandoned round's failure is not reported once a newer round has had its reply: the
+    /// app would get an error after a successful refresh, and show an offline banner over fresh
+    /// results.
+    func testAnAbandonedRoundsFailureIsNotReportedAfterANewerRoundSucceeded() {
+        let capture = Capture()
+        let client = ScriptedPostClient(failures: [httpError(503)])
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+        vm.initialRetryDelay = 0.2
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // fails, retry scheduled
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // newer round succeeds
+
+        // Wait for the old round's timer to have decided, not for a fixed time.
+        let abandoned = expectation(for: NSPredicate { _, _ in vm.abandonedRemoteEvalRoundCount == 1 }, evaluatedWith: nil)
+        wait(for: [abandoned], timeout: 10)
+
+        XCTAssertEqual(client.postCount, 2)
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.map { $0.error == nil }, [true],
+                       "only the newer round's success, no failure after it")
+    }
+
+    /// A round whose retry is already out when a newer round starts: the retry's failure is the
+    /// last word on a round that had failed, and its timer has already fired, so nothing else
+    /// reports it. Dropping it silently left refreshHandler quiet through an outage for an app
+    /// that refreshes at just the wrong moments.
+    func testAFailedRetryOfAnAbandonedRoundIsReported() {
+        let capture = Capture()
+        let client = HeldPostClient()
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)
+        client.reply(0, with: httpError(503))   // the round fails; its retry goes out shortly
+        let retried = expectation(for: NSPredicate { _, _ in client.postCount == 2 }, evaluatedWith: nil)
+        wait(for: [retried], timeout: 10)
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // newer round, held
+        client.reply(1, with: httpError(503))   // the retry fails after it was superseded
+
+        XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1, "the abandoned round's failure went unreported")
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.first?.error?.code, .failedToFetchData)
+    }
+
+    /// A newer round means the inputs changed, so a scheduled retry of the older round must not
+    /// resend its stale payload.
+    func testSupersededRemoteEvalRoundIsNotRetried() {
+        let capture = Capture()
+        let client = ScriptedPostClient(failures: [httpError(503)], holdAfterFailures: true)
+        let vm = makeRemoteEvalVM(client: client, delegate: capture)
+        vm.initialRetryDelay = 0.2
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // fails, retry scheduled
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true, force: true)  // newer round, held
+
+        let abandoned = expectation(for: NSPredicate { _, _ in vm.abandonedRemoteEvalRoundCount == 1 }, evaluatedWith: nil)
+        wait(for: [abandoned], timeout: 10)
+
+        XCTAssertEqual(client.postCount, 2, "the superseded round must not send its retry")
+        XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 1,
+                       "the abandoned round had failed, so its failure is reported — an app refreshing faster than the backoff would otherwise never hear one")
+        XCTAssertEqual(capture.featuresUpdateIsCompleteArguments.first?.error?.code, .failedToFetchData)
+    }
+
+    /// A retry sends the inputs as they are when it fires. Not every input change starts a new
+    /// round, and resending the round's original payload after a user switch would apply and cache
+    /// the previous user's evaluation for the new one.
+    func testARetrySendsTheCurrentInputs() {
+        final class PayloadDelegate: FeaturesFlowDelegate {
+            var current: RemoteEvalParams?
+            func featuresFetchedSuccessfully(features: Features, isRemote: Bool) {}
+            func featuresAPIModelSuccessfully(model: FeaturesDataModel) {}
+            func featuresFetchFailed(error: SDKError, isRemote: Bool) {}
+            func savedGroupsFetchFailed(error: SDKError, isRemote: Bool) {}
+            func savedGroupsFetchedSuccessfully(savedGroups: JSON, isRemote: Bool) {}
+            func contextualBanditsFetchFailed(error: SDKError, isRemote: Bool) {}
+            func contextualBanditsFetchedSuccessfully(contextualBandits: JSON, isRemote: Bool) {}
+            var onComplete: (() -> Void)?
+            func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) { onComplete?() }
+            func currentRemoteEvalPayload() -> RemoteEvalParams? { current }
+        }
+        final class RecordingClient: MockNetworkClient {
+            var posted: [String] = []
+            var failFirst = true
+            override func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+                posted.append((params["attributes"] as? [String: Any])?["id"] as? String ?? "")
+                if failFirst { failFirst = false; errorResult(NSError(domain: Constants.httpErrorDomain, code: 503)); return }
+                super.consumePOSTRequest(url: url, params: params, successResult: successResult, errorResult: errorResult)
+            }
+        }
+        let delegate = PayloadDelegate()
+        let client = RecordingClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let vm = makeRemoteEvalVM(client: client, delegate: delegate)
+        let done = expectation(description: "the retry completes")
+        delegate.onComplete = { done.fulfill() }
+
+        vm.fetchFeatures(apiUrl: "https://example.com", remoteEval: true,
+                         payload: RemoteEvalParams(attributes: JSON(["id": "user-a"]), forcedFeatures: nil, forcedVariations: nil),
+                         force: true)
+        // The user switches while the retry waits, without starting a new round.
+        delegate.current = RemoteEvalParams(attributes: JSON(["id": "user-b"]), forcedFeatures: nil, forcedVariations: nil)
+
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(client.posted, ["user-a", "user-b"])
     }
 
     // MARK: - prepareFeaturesData: encryptedFeatures without key
@@ -436,5 +617,51 @@ class FeaturesViewModelExtendedTests: XCTestCase {
         XCTAssertEqual(capture.featuresUpdateIsCompleteCallCount, 2, "Expected to call featuresAreUpToDate delegate method")
         XCTAssertEqual(capture.featuresUpdateIsCompleteArguments[1].error, nil)
         XCTAssertEqual(capture.featuresUpdateIsCompleteArguments[1].isRemote, true)
+    }
+}
+
+/// Fails remote-eval POSTs with the scripted errors in order, then answers with the mock's success
+/// response, or holds the reply forever when `holdAfterFailures` is set.
+/// Holds every POST until the test answers it, so a test can order replies against new rounds.
+private class HeldPostClient: MockNetworkClient {
+    private let lock = NSLock()
+    private var pending: [(success: (Data) -> Void, failure: (Error) -> Void)] = []
+    var postCount: Int { lock.lock(); defer { lock.unlock() }; return pending.count }
+
+    init() { super.init(successResponse: MockResponse().successResponse, error: nil as Error?) }
+
+    override func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+        lock.lock(); pending.append((successResult, errorResult)); lock.unlock()
+    }
+
+    func reply(_ index: Int, with error: Error) {
+        lock.lock(); let request = pending[index]; lock.unlock()
+        request.failure(error)
+    }
+}
+
+private class ScriptedPostClient: MockNetworkClient {
+    private let lock = NSLock()
+    private var failures: [Error]
+    private let holdAfterFailures: Bool
+    private var _postCount = 0
+    var postCount: Int { lock.lock(); defer { lock.unlock() }; return _postCount }
+
+    init(failures: [Error], holdAfterFailures: Bool = false) {
+        self.failures = failures
+        self.holdAfterFailures = holdAfterFailures
+        super.init(successResponse: MockResponse().successResponse, error: nil as Error?)
+    }
+
+    override func consumePOSTRequest(url: String, params: [String: Any], successResult: @escaping (Data) -> Void, errorResult: @escaping (any Error) -> Void) {
+        lock.lock()
+        _postCount += 1
+        let failure = failures.isEmpty ? nil : failures.removeFirst()
+        lock.unlock()
+        if let failure {
+            errorResult(failure)
+        } else if !holdAfterFailures {
+            super.consumePOSTRequest(url: url, params: params, successResult: successResult, errorResult: errorResult)
+        }
     }
 }

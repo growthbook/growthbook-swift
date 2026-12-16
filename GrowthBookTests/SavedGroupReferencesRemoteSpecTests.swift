@@ -196,6 +196,8 @@ class SavedGroupReferencesRemoteSpecTests: XCTestCase {
         .setRefreshHandler(refreshHandler: { reported.append($0) })
         .setNetworkDispatcher(networkDispatcher: client)
         .initializer()
+        // The newer request's failure must be reported at once, not after the remote-eval backoff
+        sdk.featureVM.maxRetryAttempts = 0
 
         sdk.setRemoteGroupIds(["grp_new"])
         client.held[1].failure(SDKError.failedToLoadData)
