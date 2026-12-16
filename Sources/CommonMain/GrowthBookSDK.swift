@@ -272,6 +272,20 @@ protocol GrowthBookProtocol: AnyObject {
         return self
     }
 
+    /// Registers a handler for every impression `GrowthBookSDK.interleave` drafts, with no
+    /// de-duplication. Record these exposures for the interleaving analysis.
+    ///
+    /// The same impressions also reach plugins as an `InterleaveExposure.eventName` event through
+    /// `logEvent`, which the built-in tracking plugin records, so set this only if you want the
+    /// typed exposure. Called on the thread that finished the draft, outside the SDK's lock:
+    /// return quickly.
+    /// - Parameter handler: InterleaveExposureHandler
+    /// - Returns: GrowthBookBuilder
+    public func setInterleaveExposureHandler(_ handler: @escaping InterleaveExposureHandler) -> GrowthBookBuilder {
+        growthBookBuilderModel.interleaveExposureHandler = handler
+        return self
+    }
+
     /// Registers a plugin that will receive experiment and feature evaluation events.
     /// - Parameter plugin: Any object conforming to `GrowthBookPlugin`.
     /// - Returns: GrowthBookBuilder
@@ -332,6 +346,10 @@ protocol GrowthBookProtocol: AnyObject {
         // is rather than cleared, and stableSession doesn't lock the session without it.
         var savedGroupsUnreadable = false
         var contextualBanditsUnreadable = false
+        // Interleaving definitions travel in the same envelope, and are handled like the bandits
+        var initialInterleavings: JSON? = nil
+        var interleavingsCacheContent: Data? = nil
+        var interleavingsUnreadable = false
 
         if let featuresData = growthBookBuilderModel.features {
             let decoder = JSONDecoder()
@@ -353,6 +371,17 @@ protocol GrowthBookProtocol: AnyObject {
                     && !(featuresModel.encryptedSavedGroups ?? "").isEmpty
                 contextualBanditsUnreadable = initialContextualBandits == nil
                     && !(featuresModel.encryptedContextualBandits ?? "").isEmpty
+                (initialInterleavings, interleavingsUnreadable) = parsePreloadedInterleavings(
+                    from: featuresModel,
+                    encryptionKey: growthBookBuilderModel.encryptionKey
+                )
+                if let interleavings = initialInterleavings {
+                    if let encrypted = featuresModel.encryptedInterleavings, !encrypted.isEmpty {
+                        interleavingsCacheContent = encrypted.data(using: .utf8)
+                    } else {
+                        interleavingsCacheContent = try? JSONEncoder().encode(interleavings)
+                    }
+                }
                 if let contextualBandits = initialContextualBandits {
                     if let encrypted = featuresModel.encryptedContextualBandits, !encrypted.isEmpty {
                         contextualBanditsCacheContent = encrypted.data(using: .utf8)
@@ -416,6 +445,7 @@ protocol GrowthBookProtocol: AnyObject {
             forcedFeatureValues: growthBookBuilderModel.forcedFeatureValues,
             remoteGroupIds: growthBookBuilderModel.remoteGroupIds
         )
+        evaluationData.interleavings = initialInterleavings
 
         let contextManager = ContextManager(globalConfig: globalConfig, evalData: evaluationData)
 
@@ -449,6 +479,11 @@ protocol GrowthBookProtocol: AnyObject {
             } else if !contextualBanditsUnreadable {
                 cachingManager.saveContent(fileName: Constants.contextualBanditsCache, content: Data())
             }
+            if let interleavingsCacheContent {
+                cachingManager.saveContent(fileName: Constants.interleavingsCache, content: interleavingsCacheContent)
+            } else if !interleavingsUnreadable {
+                cachingManager.saveContent(fileName: Constants.interleavingsCache, content: Data())
+            }
         }
 
         // Pass the parsed features when the caller supplied a valid, non-empty payload,
@@ -457,7 +492,31 @@ protocol GrowthBookProtocol: AnyObject {
         let preloadedFeatures: Features? = hasPreloadedPayload ? initialFeatures : nil
         return GrowthBookSDK(contextManager: contextManager, refreshHandler: refreshHandler, logLevel: growthBookBuilderModel.logLevel, networkDispatcher: networkDispatcher, features: preloadedFeatures, cachingManager: cachingManager, ttlSeconds: ttlSeconds,
                              preloadedSavedGroupsUnreadable: savedGroupsUnreadable,
-                             preloadedContextualBanditsUnreadable: contextualBanditsUnreadable)
+                             preloadedContextualBanditsUnreadable: contextualBanditsUnreadable,
+                             preloadedInterleavingsUnreadable: interleavingsUnreadable,
+                             interleaveExposureHandler: growthBookBuilderModel.interleaveExposureHandler)
+    }
+
+    /// Extracts the `interleavings` section from a preloaded payload, decrypting it first when the
+    /// payload uses `encryptedInterleavings`. `interleavings` is `nil` when there are none, the
+    /// section isn't a JSON object (encrypted or not), or it can't be decrypted: interleaving then
+    /// serves one ranker's list. Only the last is `unreadable`, which keeps the cached definitions
+    /// rather than clearing them, as on the network path.
+    private func parsePreloadedInterleavings(from model: FeaturesDataModel, encryptionKey: String?)
+        -> (interleavings: JSON?, unreadable: Bool) {
+        let section: JSON?
+        if let encrypted = model.encryptedInterleavings, !encrypted.isEmpty {
+            guard let encryptionKey, !encryptionKey.isEmpty,
+                  let decrypted = Crypto().getInterleavingsFromEncrypted(encryptedString: encrypted, encryptionKey: encryptionKey) else {
+                logger.error("Failed to decrypt interleavings from preloaded payload")
+                return (nil, true)
+            }
+            section = decrypted
+        } else {
+            section = model.interleavings
+        }
+        guard let section, section.type == .dictionary else { return (nil, false) }
+        return (section, false)
     }
 
     /// Extracts the `contextualBandits` section from a preloaded (offline-mode) payload, decrypting
@@ -551,6 +610,14 @@ protocol GrowthBookProtocol: AnyObject {
     /// earlier payload's section, or lock an empty one, to the preloaded features.
     private var savedGroupsAwaitRemote: Bool = false
     private var banditsAwaitRemote: Bool = false
+    /// The interleaving definitions' stableSession latch, as `savedGroupsEstablished`: the `$interleave:`
+    /// flags are locked with the features, so the definitions they gate must be too.
+    private var interleavingsEstablished: Bool = false
+    private var interleavingsAwaitRemote: Bool = false
+    /// Receives every drafted interleave impression. Fixed at init.
+    private let interleaveExposureHandler: InterleaveExposureHandler?
+    /// Set once the warning that interleave exposures go nowhere has been logged. Guarded by `lock`.
+    private var warnedNoInterleaveConsumer = false
 
     /// Delivers what plugins have buffered, and waits for it to leave the device.
     ///
@@ -593,6 +660,183 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
+    // MARK: - Interleaving
+
+    /// Merges the lists of an interleaving experiment's two rankers into one with team-draft
+    /// interleaving, and reports the impression to the `setInterleaveExposureHandler` handler and,
+    /// as an `InterleaveExposure.eventName` event, to the plugins. The same payload and
+    /// `rankingId` always give the same order.
+    ///
+    /// `getList` is called with each ranker's config as authored in GrowthBook, for both rankers
+    /// at once, so what it shares between the two calls must be safe for concurrent use. Each call
+    /// must report exactly once; a second report is ignored.
+    ///
+    /// The list is not interleaved, and nothing is reported, when the experiment is not in the
+    /// payload, its targeting excludes the user, the user has no value for its hash attribute, the
+    /// SDK is disabled or in QA mode, `enabled` is false, the second ranker fails or an item has no
+    /// id. One ranker's list is served then, and `InterleaveResult.reason` says why: the first
+    /// ranker's, the one the experiment's `$interleave:` flag names, or `fallbackConfig`'s when the
+    /// experiment is not in the payload.
+    ///
+    /// Fails with what `getList` fails with for the list being served, which for an interleaved
+    /// call is the first ranker's: it is the default, so nothing is left to serve without it.
+    ///
+    /// Swift only: the generic item type can't cross into Objective-C.
+    ///
+    /// - Parameters:
+    ///   - key: the interleaving experiment's key
+    ///   - fallbackConfig: the config `getList` gets when the experiment is not in the payload,
+    ///     e.g. before it starts or after it stops
+    ///   - rankingId: one id per query or impression. It seeds the draft, so reusing it, e.g.
+    ///     across pages, replays the same list. Defaults to a random UUID
+    ///   - enabled: false skips interleaving for this call, e.g. for a sort the user selected, and
+    ///     serves the first ranker's list
+    ///   - maxItems: caps the returned list; `nil` for no cap
+    ///   - getItemId: an item's id, which must not be empty. Defaults to the item itself for
+    ///     strings and numbers, and the `id` field of a `JSON` object or dictionary
+    ///   - getList: fetches one ranker's list for its config, and reports it to its completion
+    ///   - completion: the result, called once, on the thread the last `getList` report came on
+    public func interleave<T>(
+        key: String,
+        fallbackConfig: JSON,
+        rankingId: String? = nil,
+        enabled: Bool = true,
+        maxItems: Int? = nil,
+        getItemId: ((T) -> String)? = nil,
+        getList: @escaping (_ config: JSON, _ completion: @escaping (Result<[T], Error>) -> Void) -> Void,
+        completion: @escaping (Result<InterleaveResult<T>, Error>) -> Void
+    ) {
+        let call = InterleaveCall(rankingId: rankingId, maxItems: maxItems, getItemId: getItemId)
+        let plan = withLock { makeInterleavePlan(key: key, fallbackConfig: fallbackConfig, enabled: enabled) }
+
+        switch plan {
+        case let .serve(config, variation, reason):
+            getList(config, InterleaveOnce { result in
+                completion(result.map { call.notInterleaved($0, variation: variation, reason: reason) })
+            }.call)
+        case let .draft(draft):
+            let collector = InterleaveCollector<T> { control, treatment in
+                completion(control.map { call.finish(draft, control: $0, treatment: treatment) })
+            }
+            let variations = draft.definition.variations
+            getList(variations[0].config, InterleaveOnce { collector.set(0, $0) }.call)
+            getList(variations[1].config, InterleaveOnce { collector.set(1, $0) }.call)
+        }
+    }
+
+    /// `interleave` for `async` ranking functions: see the completion-handler form for the
+    /// contract. When the first ranker throws, the second ranker's task is cancelled and awaited
+    /// before the error is rethrown.
+    @available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)
+    public func interleave<T>(
+        key: String,
+        fallbackConfig: JSON,
+        rankingId: String? = nil,
+        enabled: Bool = true,
+        maxItems: Int? = nil,
+        getItemId: ((T) -> String)? = nil,
+        getList: @escaping (_ config: JSON) async throws -> [T]
+    ) async throws -> InterleaveResult<T> {
+        let call = InterleaveCall(rankingId: rankingId, maxItems: maxItems, getItemId: getItemId)
+        let plan = withLock { makeInterleavePlan(key: key, fallbackConfig: fallbackConfig, enabled: enabled) }
+
+        switch plan {
+        case let .serve(config, variation, reason):
+            return call.notInterleaved(try await getList(config), variation: variation, reason: reason)
+        case let .draft(draft):
+            let variations = draft.definition.variations
+            async let treatment: Result<[T], Error> = {
+                do { return .success(try await getList(variations[1].config)) } catch { return .failure(error) }
+            }()
+            let control = try await getList(variations[0].config)
+            return call.finish(draft, control: control, treatment: await treatment)
+        }
+    }
+
+    /// The rankers of every interleaving experiment in the payload, keyed by experiment key, with
+    /// the control ranker first.
+    ///
+    /// For pre-computing rankings, e.g. in a background job, with no user to call `interleave` for.
+    /// Nothing is evaluated and nothing is reported: these are every ranker that could be served to
+    /// someone, not what a given user gets. An experiment is left out when it doesn't have exactly
+    /// two rankers or its `$interleave:` flag isn't in the payload, since it can't be interleaved
+    /// then. Empty until a payload has loaded.
+    public func getInterleaveRankers() -> [String: [InterleaveRanker]] {
+        withLock {
+            let evalData = contextManager.getEvaluationData()
+            var rankers: [String: [InterleaveRanker]] = [:]
+            for key in evalData.interleavings?.dictionary?.keys ?? [:].keys {
+                if let found = interleaveRankers(key: key, evalData: evalData) { rankers[key] = found }
+            }
+            return rankers
+        }
+    }
+
+    /// The rankers of one interleaving experiment, as `getInterleaveRankers()` returns them; empty
+    /// when it has none.
+    public func getInterleaveRankers(forKey key: String) -> [InterleaveRanker] {
+        withLock { interleaveRankers(key: key, evalData: contextManager.getEvaluationData()) ?? [] }
+    }
+
+    private func interleaveRankers(key: String, evalData: EvaluationData) -> [InterleaveRanker]? {
+        guard let json = evalData.interleavings?.dictionary?[key],
+              evalData.features[InterleavingDefinition.featurePrefix + key] != nil else { return nil }
+        let variations = InterleavingDefinition(json: json).variations
+        return variations.count == 2 ? variations : nil
+    }
+
+    /// Decides, from one snapshot under the lock, whether to draft or which list to serve, so a
+    /// payload update mid-call can't pair a definition with another payload's `$interleave:` flag.
+    private func makeInterleavePlan(key: String, fallbackConfig: JSON, enabled: Bool) -> InterleavePlan {
+        let globalConfig = contextManager.getGlobalConfig()
+        let definition = contextManager.getEvaluationData().interleavings?.dictionary?[key]
+            .map(InterleavingDefinition.init(json:))
+        let variations = definition?.variations ?? []
+
+        func serve(_ ranker: InterleaveRanker?, _ reason: InterleaveReason) -> InterleavePlan {
+            .serve(config: ranker?.config ?? fallbackConfig, variation: ranker?.key, reason: reason)
+        }
+
+        if !enabled || !globalConfig.isEnabled || globalConfig.isQaMode {
+            return serve(variations.first, .disabled)
+        }
+        guard let definition, variations.count == 2 else { return serve(nil, .noExperiment) }
+
+        // The user the flag is evaluated for, read first: evaluating it calls plugins, which can
+        // change the attributes under this recursive lock, and the exposure must report the user
+        // the flag was evaluated for
+        let attributes = contextManager.getEvalContext().userContext.attributes
+        let hashValue = interleaveHashValue(attributes[definition.hashAttribute])
+        // Evaluated like any other feature, so its targeting and coverage apply and it is reported
+        // as feature usage, as in the reference SDK
+        let flag = _evalFeature(id: InterleavingDefinition.featurePrefix + key).value ?? JSON.null
+
+        guard flag.type == .dictionary, jsTruthy(flag["interleave"]) else {
+            // Without the hash attribute the flag's rule is skipped too, and the missing attribute
+            // is the cause worth reporting
+            let reason: InterleaveReason = hashValue == nil ? .noHashAttribute : .notTargeted
+            // A flag that isn't interleaving serves its value, a ranker's key
+            if flag.type == .string {
+                return serve(variations.first { $0.key == flag.stringValue }, reason)
+            }
+            return serve(variations[0], reason)
+        }
+        guard let hashValue else { return serve(variations[0], .noHashAttribute) }
+
+        let registry = globalConfig.pluginRegistry
+        let handler = interleaveExposureHandler
+        if handler == nil && registry.isEmpty && !warnedNoInterleaveConsumer {
+            warnedNoInterleaveConsumer = true
+            logger.warning("interleave exposures are not being recorded: set setInterleaveExposureHandler or add a tracking plugin")
+        }
+        return .draft(InterleaveDraft(key: key, definition: definition, hashValue: hashValue) { exposure in
+            // Exposure reporting must never break serving
+            handler?(exposure)
+            registry.logEvent(eventName: InterleaveExposure.eventName,
+                              properties: exposure.eventProperties, attributes: attributes)
+        })
+    }
+
     /// Shuts plugins down, flushing what they hold first.
     ///
     /// Unlike `flush`, this ends them: nothing is recorded afterwards, and later evaluations are
@@ -619,6 +863,8 @@ protocol GrowthBookProtocol: AnyObject {
          ttlSeconds: Int,
          preloadedSavedGroupsUnreadable: Bool = false,
          preloadedContextualBanditsUnreadable: Bool = false,
+         preloadedInterleavingsUnreadable: Bool = false,
+         interleaveExposureHandler: InterleaveExposureHandler? = nil,
          appSavedGroups: JSON? = nil) {
         self.contextManager = contextManager
         self.refreshHandler = refreshHandler
@@ -626,6 +872,7 @@ protocol GrowthBookProtocol: AnyObject {
         self.appSavedGroups = appSavedGroups
         self.cachingManager = cachingManager
         self.ttlSeconds = ttlSeconds
+        self.interleaveExposureHandler = interleaveExposureHandler
         super.init()
 
         // Saved groups and bandits lock with the features they arrived with: only when the
@@ -639,6 +886,8 @@ protocol GrowthBookProtocol: AnyObject {
             banditsEstablished = !preloadedContextualBanditsUnreadable
             savedGroupsAwaitRemote = preloadedSavedGroupsUnreadable
             banditsAwaitRemote = preloadedContextualBanditsUnreadable
+            interleavingsEstablished = !preloadedInterleavingsUnreadable
+            interleavingsAwaitRemote = preloadedInterleavingsUnreadable
         }
 
         self.featureVM = FeaturesViewModel(delegate: self, dataSource: FeaturesDataSource(dispatcher: networkDispatcher), cachingManager: cachingManager, ttlSeconds: ttlSeconds, preloadedFeatures: features)
@@ -1069,6 +1318,43 @@ protocol GrowthBookProtocol: AnyObject {
             // A session whose payload has no bandits keeps having none
             if stableSession && sessionEstablished {
                 banditsEstablished = true
+            }
+        }
+    }
+
+    func interleavingsFetchedSuccessfully(interleavings: JSON, isRemote: Bool) {
+        applyInterleavings(interleavings, isRemote: isRemote)
+    }
+
+    func interleavingsCleared(isRemote: Bool) {
+        applyInterleavings(nil, isRemote: isRemote)
+    }
+
+    /// Applies a payload's interleaving definitions, or clears them for `nil`. Under stableSession
+    /// they lock with the features, as saved groups do: a definition swapped mid-session would be
+    /// drafted against the previous payload's `$interleave:` flag. The network path has already
+    /// cached them for the next session.
+    private func applyInterleavings(_ interleavings: JSON?, isRemote: Bool) {
+        withLock {
+            let stableSession = contextManager.getGlobalConfig().stableSession
+            if stableSession && interleavingsEstablished {
+                logger.debug("stableSession: interleavings not applied — session interleavings already established")
+                return
+            }
+            if !isRemote && interleavingsAwaitRemote {
+                logger.debug("stableSession: cached interleavings not applied — waiting for a fetched payload")
+                return
+            }
+            interleavingsAwaitRemote = false
+
+            if contextManager.getEvaluationData().interleavings != interleavings {
+                contextManager.updateEvalData { data in
+                    data.interleavings = interleavings
+                }
+            }
+            // Lock only once the features have, for the reason given on savedGroupsFetchedSuccessfully
+            if stableSession && sessionEstablished {
+                interleavingsEstablished = true
             }
         }
     }

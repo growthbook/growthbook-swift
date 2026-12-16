@@ -555,6 +555,40 @@ var sdkInstance: GrowthBookSDK = GrowthBookBuilder(
 Aggregate (non-contextual) bandits need nothing from this: they are delivered as ordinary experiments with server-computed weights and work through the existing bucketing and sticky bucketing paths.
 
 
+## Interleaving
+
+Interleaving compares two rankers — search, recommendations, a feed — on the same user and query. Instead of splitting users between them, the SDK drafts one list from both with team-draft interleaving and records which ranker contributed each item. Clicks on contested items then show which ranker people prefer, with far less traffic than an A/B test of the whole page. Interleaving is a GrowthBook Enterprise feature.
+
+`interleave` fetches both rankers' lists through your `getList`, each with its ranker's config as authored in GrowthBook, and returns the drafted list:
+
+```swift
+let result = try await sdkInstance.interleave(
+    key: "search-ranking",
+    fallbackConfig: ["algorithm": "v1"],
+    getItemId: { (product: Product) in product.id }
+) { config in
+    try await rankingService.rank(query, algorithm: config["algorithm"].stringValue)
+}
+// result.result, result.inExperiment, result.reason
+
+sdkInstance.logEvent("Product Clicked", properties: result.eventProperties(itemId: product.id))
+```
+
+On iOS 12 and other targets without Swift concurrency, use the completion-handler form, whose `getList` reports each list to a completion. Interleaving is Swift only: `interleave`'s item type is generic, which Objective-C can't express, and the rest of the API (rankers, exposures) only serves it.
+
+- Each drafted impression is reported, with no de-duplication, as an `Interleave Exposure` event to the plugins — the built-in tracking plugin records it — and to the handler set with `GrowthBookBuilder.setInterleaveExposureHandler(_:)`. A warning is logged once if nothing receives it.
+- Pass a `rankingId` per query or impression: it seeds the draft, so reusing it (say, across pages) replays the same list. It defaults to a random UUID.
+- Items are identified by themselves when they are strings or numbers, and by an `id` field when they are `JSON` objects or dictionaries. Anything else, such as your own structs, needs `getItemId`.
+- `maxItems` caps the list; `enabled: false` skips interleaving for a call, e.g. for a sort the user picked.
+- `getList` runs for both rankers at once, so whatever it shares must be safe for concurrent use.
+
+The list is not interleaved, and nothing is reported, when the experiment is not in the payload, its targeting excludes the user, the user has no value for its hash attribute, the SDK is disabled or in QA mode, the second ranker fails or an item has no id. One ranker's list is served then, and `result.reason` says why. When the first ranker fails, its error is the caller's.
+
+`getInterleaveRankers()` and `getInterleaveRankers(forKey:)` return every running experiment's rankers and configs without evaluating anything, for pre-computing rankings in a background job.
+
+The definitions arrive in the payload as `interleavings` (or `encryptedInterleavings`), are cached with the features and, under [Stable Session Mode](#stable-session-mode), stay fixed for the session like the features. **GrowthBook only sends them to SDK connections that declare the `interleaving` capability**, which the Swift SDK does not yet: until it does, interleaving only works with a payload you supply yourself.
+
+
 ## Sticky Bucketing
 
 Sticky bucketing ensures that users see the same experiment variant, even when user session, user login status, or experiment parameters change. See the [Sticky Bucketing docs](/app/sticky-bucketing) for more information. If your organization and experiment supports sticky bucketing, you must implement an instance of the `StickyBucketService` to use Sticky Bucketing. For simple bucket persistence using the browser's LocalStorage (can be polyfilled for other environments).

@@ -55,6 +55,14 @@ class TestHelper {
         loadJSON(named: "local-cases", failIfMissing: true)?.dictionaryValue["evalCondition"]?.arrayValue
     }
 
+    /// Interleaving cases (`teamDraft`, `interleave`), generated with the JS SDK 2.2.0 and taken
+    /// verbatim from growthbook-golang's `cases.json` (2026-12-15), as the canonical corpus doesn't
+    /// carry them yet. Their own file for the reason given on `getLocalEvalConditionData`: once
+    /// upstream's corpus has them, move them to `json.json` and register them in SpecCoverageTests.
+    func getInterleaveData(_ section: String) -> [JSON]? {
+        loadJSON(named: "interleave-cases", failIfMissing: true)?.dictionaryValue[section]?.arrayValue
+    }
+
     func getContextualBanditData() -> [JSON]? {
         let array = testData?.dictionaryValue["contextualBandit"]
         return array?.arrayValue

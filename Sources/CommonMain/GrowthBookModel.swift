@@ -43,6 +43,8 @@ public struct GrowthBookModel {
     public var plugins: [GrowthBookPlugin] = []
     /// The ids of the remote saved groups the user is in, or nil while unresolved.
     public var remoteGroupIds: [String]? = nil
+    /// Receives every impression `GrowthBookSDK.interleave` drafts.
+    public var interleaveExposureHandler: InterleaveExposureHandler? = nil
 
     /// Initialize GrowthBookModel.
     ///
