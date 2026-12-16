@@ -490,13 +490,13 @@ class PollingTests: XCTestCase {
     func testASuccessResetsTheBackoff() {
         let vm = makeViewModel()
         XCTAssertTrue(vm.startPolling(interval: 60) { $0(nil) })
-        let timer = vm.pollTimer!
+        let generation = vm.pollGeneration
 
-        vm.scheduleNextPoll(timer: timer, interval: 60, failed: true)
-        vm.scheduleNextPoll(timer: timer, interval: 60, failed: true)
+        vm.scheduleNextPoll(generation: generation, interval: 60, failed: true)
+        vm.scheduleNextPoll(generation: generation, interval: 60, failed: true)
         XCTAssertEqual(vm.pollFailures, 2)
 
-        vm.scheduleNextPoll(timer: timer, interval: 60, failed: false)
+        vm.scheduleNextPoll(generation: generation, interval: 60, failed: false)
         XCTAssertEqual(vm.pollFailures, 0, "One success clears the backoff")
 
         vm.stopPolling()
@@ -704,6 +704,58 @@ class PollingTests: XCTestCase {
                        "a second drop inside the grace must not push the round back")
 
         XCTAssertEqual(FeaturesViewModel.resumeDeadline(kept: nil, now: now, interval: interval, grace: grace), now + interval)
+    }
+
+    /// A stream that opens and drops while a round is out resumes the loop on a new timer. That
+    /// timer must not send a second request while the first is still waiting on a slow network:
+    /// the two replies could land in either order, the older one replacing newer features. It
+    /// waits for the round out, which rearms it.
+    func testAStreamDropMidRoundDoesNotStartASecondRequest() {
+        let vm = makeViewModel()
+        vm.streamDropGrace = 0.05
+        let lock = NSLock()
+        var rounds = 0
+        var pending: ((SDKError?) -> Void)?
+        XCTAssertTrue(vm.startPolling(interval: 0.05) { completion in
+            lock.lock(); rounds += 1; if rounds == 1 { pending = completion }; lock.unlock()
+        })
+        waitUntil({ lock.lock(); defer { lock.unlock() }; return rounds == 1 }(), timeout: 30)
+
+        let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        deliverResponse(statusCode: 200, to: handler)
+        waitUntil(vm.isStreamOpen)
+        drop(handler, statusCode: nil)
+        waitUntil(vm.isPolling)
+
+        // The resumed loop comes due within 0.05s; give it ample time to (wrongly) fire.
+        Thread.sleep(forTimeInterval: 0.5)
+        lock.lock(); let whileOut = rounds; let finish = pending; lock.unlock()
+        XCTAssertEqual(whileOut, 1, "a second round went out while the first was still in flight")
+
+        finish?(nil)
+        waitUntil({ lock.lock(); defer { lock.unlock() }; return rounds >= 2 }(), timeout: 30)
+        vm.stopPolling()
+    }
+
+    /// A stream that opens and drops pauses and resumes the loop, but a failing host stays backed
+    /// off: the failure count survives the pause. Only a successful round or `stopPolling()`
+    /// clears it.
+    func testAStreamPauseKeepsTheBackoff() {
+        let vm = makeViewModel()
+        XCTAssertTrue(vm.startPolling(interval: 60) { _ in })
+        vm.scheduleNextPoll(generation: vm.pollGeneration, interval: 60, failed: true)
+        vm.scheduleNextPoll(generation: vm.pollGeneration, interval: 60, failed: true)
+        XCTAssertEqual(vm.pollFailures, 2)
+
+        let handler = vm.makeStreamingHandler(url: URL(string: "https://host.com/sub/\(clientKey)")!)
+        deliverResponse(statusCode: 200, to: handler)
+        waitUntil(vm.isStreamOpen)
+        drop(handler, statusCode: nil)
+        waitUntil(vm.isPolling)
+        XCTAssertEqual(vm.pollFailures, 2, "the stream pausing the loop wiped its backoff")
+
+        vm.stopPolling()
+        XCTAssertEqual(vm.pollFailures, 0, "stopPolling() starts the next loop without a backoff")
     }
 
     /// A stream that opens while a round is out pauses the loop, and that round's completion no

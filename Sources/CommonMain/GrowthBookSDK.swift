@@ -841,11 +841,16 @@ protocol GrowthBookProtocol: AnyObject {
             }
             let started = featureVM.startPolling(interval: interval) { [weak self] completion in
                 guard let self else { return completion(nil) }
-                // Forced: the interval the caller configured is the interval they asked for, and
-                // one shorter than `ttlSeconds` would otherwise send nothing. A forced fetch skips
-                // the up-front disk cache read; a 304 or a failed round still re-reads the cache,
-                // as any refresh does.
-                self.performRefresh(force: true, completion: completion)
+                self.withLock {
+                    // Checked under the SDK lock, which `stopPolling()` holds: a timer that fired
+                    // while a stop was in progress sends nothing once that stop has returned.
+                    guard self.featureVM.isPollingRequested else { return completion(nil) }
+                    // Forced: the interval the caller configured is the interval they asked for,
+                    // and one shorter than `ttlSeconds` would otherwise send nothing. A forced
+                    // fetch skips the up-front disk cache read; a 304 or a failed round still
+                    // re-reads the cache, as any refresh does.
+                    self.performRefresh(force: true, completion: completion)
+                }
             }
             if !started {
                 if featureVM.isStreamOpen {

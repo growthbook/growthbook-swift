@@ -81,9 +81,24 @@ class FeaturesViewModel {
     /// Whether the stream is open right now: set by its `onConnect` (a 200), cleared by any
     /// `onDisconnect`. `sseHandler` existing says nothing about this — it is built once and kept.
     private var streamOpen = false
-    /// Consecutive failed rounds, used to grow the backoff. Reset by the first success.
-    /// Readable internally so a test can assert the reset without waiting out a real backoff.
+    /// Consecutive failed rounds, used to grow the backoff. Reset by the first success and by
+    /// `stopPolling()` — not by a stream pausing the loop: a proxy that keeps opening and dropping
+    /// the stream would otherwise wipe the backoff on every drop, and a failing host would be
+    /// polled at the plain interval. Readable internally so a test can assert it without waiting
+    /// out a real backoff.
     private(set) var pollFailures = 0
+    /// Whether a round's request is out. A round is never started while another is: a stream that
+    /// opens and drops mid-round resumes the loop on a new timer, and that timer could fire while
+    /// the earlier round is still waiting on a slow network — two requests whose replies can land
+    /// in either order, the older one replacing the newer features.
+    private var pollRoundInFlight = false
+    /// Whether the current loop came due while a round was out and skipped its own; that round's
+    /// completion then rearms it.
+    private var pollRoundSkipped = false
+    /// Bumped by `stopPolling()`. A round's completion counts towards the backoff only for the
+    /// loop it belongs to: after a stop and a restart mid-round (background, then foreground), a
+    /// failure there gave the new loop a backoff it never earned.
+    private(set) var pollGeneration = 0
     /// The delay the loop was last rearmed with. Readable internally so a test can check the
     /// backoff reaches the timer without timing real rounds.
     private(set) var lastPollDelay: TimeInterval?
@@ -136,6 +151,14 @@ class FeaturesViewModel {
     var nextPollDeadline: DispatchTime? {
         pollLock.lock(); defer { pollLock.unlock() }
         return pollDeadline
+    }
+
+    /// Whether `startPolling` was asked for and `stopPolling()` hasn't been called since — whether
+    /// a round is wanted at all. The SDK checks it under its own lock before sending a round, so a
+    /// timer that fired while `stopPolling()` held that lock sends nothing after the stop returns.
+    var isPollingRequested: Bool {
+        pollLock.lock(); defer { pollLock.unlock() }
+        return pollRequest != nil
     }
 
     /// Whether the stream is open right now.
@@ -195,6 +218,9 @@ class FeaturesViewModel {
         pollLock.lock()
         pollRequest = nil
         pollDeadline = nil
+        pollFailures = 0
+        pollRoundSkipped = false
+        pollGeneration += 1
         let timer = pausePollingLocked()
         pollLock.unlock()
         timer?.cancel()
@@ -264,7 +290,6 @@ class FeaturesViewModel {
     /// Creates and arms a loop; the caller resumes it after releasing `pollLock`.
     private func makePollTimerLocked(interval: TimeInterval, round: @escaping PollRound,
                                      deadline: DispatchTime) -> DispatchSourceTimer {
-        pollFailures = 0
         let timer = DispatchSource.makeTimerSource(queue: pollQueue)
         pollTimer = timer
         timer.setEventHandler { [weak self, weak timer] in
@@ -284,21 +309,25 @@ class FeaturesViewModel {
     private func pausePollingLocked() -> DispatchSourceTimer? {
         let timer = pollTimer
         pollTimer = nil
-        pollFailures = 0
         return timer
     }
 
     private func pollOnce(timer: DispatchSourceTimer, interval: TimeInterval, round: @escaping PollRound) {
         pollLock.lock()
+        // A stopped or paused loop sends nothing. The handler can already be queued when the timer
+        // is cancelled, or be waiting for this lock while `stopPolling()` holds it.
+        guard pollTimer === timer else { pollLock.unlock(); return }
+        // The round still out rearms this loop when it completes (`scheduleNextPoll`).
+        guard !pollRoundInFlight else { pollRoundSkipped = true; pollLock.unlock(); return }
+        pollRoundInFlight = true
+        let generation = pollGeneration
         // Provisional, until the round's completion sets the real one: if a stream opens mid-round
-        // the loop is paused and the completion does not rearm it, and the deadline it would leave
-        // behind — this round's — would let the next round follow seconds after the stream drops.
-        if pollTimer === timer {
-            pollDeadline = .now() + interval
-        }
+        // the loop is paused, and the deadline it would leave behind — this round's — would let
+        // the next round follow seconds after the stream drops.
+        pollDeadline = .now() + interval
         pollLock.unlock()
         round { [weak self] error in
-            self?.scheduleNextPoll(timer: timer, interval: interval, failed: error != nil)
+            self?.scheduleNextPoll(generation: generation, interval: interval, failed: error != nil)
         }
     }
 
@@ -307,20 +336,34 @@ class FeaturesViewModel {
     /// Every path through `fetchFeatures` reports a result — `prepareFeaturesData` calls the
     /// completion from a `defer` — so the chain cannot stall on a round that quietly returns.
     ///
-    /// `timer` is the loop the round belonged to. Only that loop is rearmed: after a stop and a
-    /// restart mid-round (background, then foreground), the old round's completion would otherwise
-    /// land on the new loop — a failure there gave it a backoff it never earned.
-    func scheduleNextPoll(timer: DispatchSourceTimer, interval: TimeInterval, failed: Bool) {
+    /// The loop rearmed is whichever is current: the one that sent the round, or one a stream drop
+    /// resumed meanwhile, which waited for this round instead of overlapping it. None while a
+    /// stream has the loop paused; the deadline set here is the one it resumes on. A round from
+    /// before a `stopPolling()` (`generation`) neither counts towards the backoff nor moves the
+    /// new loop's deadline — unless that loop came due and skipped its round waiting for this one,
+    /// in which case it gets one an interval out.
+    func scheduleNextPoll(generation: Int, interval: TimeInterval, failed: Bool) {
         pollLock.lock()
-        // A cancelled or replaced loop must not rearm, or stopPolling() would leave a timer behind.
-        guard pollTimer === timer else { pollLock.unlock(); return }
+        pollRoundInFlight = false
+        let skipped = pollRoundSkipped
+        pollRoundSkipped = false
+        guard generation == pollGeneration else {
+            // The current loop's own deadline stands, unless it came due and skipped its round.
+            guard skipped, let current = pollTimer else { pollLock.unlock(); return }
+            let deadline = DispatchTime.now() + interval
+            pollDeadline = deadline
+            pollLock.unlock()
+            current.schedule(deadline: deadline)
+            return
+        }
         pollFailures = failed ? pollFailures + 1 : 0
         let delay = Self.nextPollDelay(interval: interval, failures: pollFailures)
         lastPollDelay = delay
         let deadline = DispatchTime.now() + delay
         pollDeadline = deadline
+        let current = pollTimer
         pollLock.unlock()
-        timer.schedule(deadline: deadline)
+        current?.schedule(deadline: deadline)
     }
 
     /// The wait before the next round: the configured interval while rounds succeed, the backoff
