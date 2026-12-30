@@ -11,6 +11,8 @@ public enum Constants {
 
     public static let contextualBanditsCache = "ContextualBanditsCache"
 
+    static let experimentsCache = "ExperimentsCache"
+
     /// Attribute holding the ids of the remote saved groups the user is in. Internal attributes start
     /// with `__gb_`, matching GrowthBook's back end.
     public static let remoteGroupIdsAttribute = "__gb_remoteGroupIds"
@@ -93,6 +95,7 @@ public enum SDKErrorCode: String {
     case failedEncryptedFeatures
     case failedEncryptedSavedGroups
     case failedEncryptedContextualBandits
+    case failedEncryptedExperiments
     case failedParsedEncryptedData
     case failedToFetchData
     case invalidAPIURL
@@ -106,6 +109,7 @@ public enum SDKErrorCode: String {
     static let failedEncryptedFeatures = SDKError(code: .failedEncryptedFeatures)
     static let failedEncryptedSavedGroups = SDKError(code: .failedEncryptedSavedGroups)
     static let failedEncryptedContextualBandits = SDKError(code: .failedEncryptedContextualBandits)
+    static let failedEncryptedExperiments = SDKError(code: .failedEncryptedExperiments)
     static let failedParsedEncryptedData = SDKError(code: .failedParsedEncryptedData)
     static let failedToFetchData = SDKError(code: .failedToFetchData)
     static let invalidAPIURL = SDKError(code: .invalidAPIURL)

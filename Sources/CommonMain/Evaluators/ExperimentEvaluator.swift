@@ -38,8 +38,7 @@ class ExperimentEvaluator {
         }
         
         // If experiment.action is set to false, return immediately (not in experiment, variationId 0)
-        if let isActive = experiment.isActive, !isActive {
-            // TODO: check status == draft scenario
+        if experiment.isActive == false || experiment.status == "draft" {
             return getExperimentResult(gbContext: context, experiment: experiment, variationIndex: -1, hashUsed: false, featureId: featureId)
         }
         
@@ -158,6 +157,11 @@ class ExperimentEvaluator {
             return getExperimentResult(gbContext: context, experiment: experiment, variationIndex: -1, hashUsed: false, featureId: featureId)
         }
         
+        if experiment.status == "stopped" {
+            logger.info("Skip because stopped")
+            return getExperimentResult(gbContext: context, experiment: experiment, variationIndex: -1, hashUsed: false, featureId: featureId)
+        }
+
         let result = getExperimentResult(gbContext: context, experiment: experiment, variationIndex: assigned, hashUsed: true, featureId: featureId, bucket: hash, stickyBucketUsed: foundStickyBucket)
         logger.info("ExperimentResult: \(result)")
         if isStickyBucketingEnabledForExperiment(context: context, experiment: experiment) {

@@ -55,6 +55,9 @@ import Foundation
   /// Contextual bandit definitions from the feature payload, keyed by bandit ref
   public var contextualBandits: JSON?
 
+  /// Auto experiments from the payload. Only URL redirects are run: see `GrowthBookSDK.getRedirectUrl()`
+  var experiments: [Experiment]?
+
   /// The current URL, for URL targeting and query string overrides
   public var url: String? = nil
 
@@ -73,6 +76,7 @@ import Foundation
     features: Features = [:],
     savedGroups: JSON? = nil,
     contextualBandits: JSON? = nil,
+    experiments: [Experiment]? = nil,
     url: String? = nil,
     forcedFeatureValues: JSON? = nil,
     remoteGroupIds: [String]? = nil) {
@@ -86,6 +90,7 @@ import Foundation
       // `didSet` doesn't run during init
       self.hasRemoteSavedGroups = Self.containsRemoteGroup(savedGroups)
       self.contextualBandits = contextualBandits
+      self.experiments = experiments
       self.url = url
       self.forcedFeatureValues = forcedFeatureValues
       self.remoteGroupIds = remoteGroupIds

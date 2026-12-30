@@ -20,6 +20,7 @@ class SpecCoverageTests: XCTestCase {
         "decrypt": "UtilsTests.testDecrypt",
         "stickyBucket": "StickyBucketingTests (getStickyBucketingData)",
         "contextualBandit": "ContextualBanditSpecTests (getContextualBanditData)",
+        "urlRedirect": "UrlRedirectTests.testUrlRedirectSpec",
         "savedGroupReferencesV2.evalCondition": "SavedGroupReferencesV2SpecTests",
         "savedGroupReferencesV2.feature": "SavedGroupReferencesV2SpecTests",
         "savedGroupReferencesV2.run": "SavedGroupReferencesV2SpecTests",
@@ -29,7 +30,6 @@ class SpecCoverageTests: XCTestCase {
 
     /// Sections deliberately not run, with the reason. Remove an entry once the SDK supports it.
     static let excludedSections: [String: String] = [
-        "urlRedirect": "URL redirects are a browser feature; this SDK doesn't implement them.",
         "pruneCondition": "Payload reduction methods are not implemented for client SDKs to start with.",
         "reducePayload": "Payload reduction methods are not implemented for client SDKs to start with.",
     ]

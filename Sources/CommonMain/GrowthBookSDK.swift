@@ -340,6 +340,10 @@ protocol GrowthBookProtocol: AnyObject {
         // Whether the payload carries a section that couldn't be decrypted. Its cache is left as it
         // is rather than cleared, and stableSession doesn't lock the session without it.
         var savedGroupsUnreadable = false
+        // The auto experiments, handled like the two sections above
+        var initialExperiments: JSON? = nil
+        var experimentsCacheContent: Data? = nil
+        var experimentsUnreadable = false
         var contextualBanditsUnreadable = false
 
         if let featuresData = growthBookBuilderModel.features {
@@ -358,6 +362,16 @@ protocol GrowthBookProtocol: AnyObject {
                     from: featuresModel,
                     encryptionKey: growthBookBuilderModel.encryptionKey
                 )
+                initialExperiments = parsePreloadedExperiments(
+                    from: featuresModel,
+                    encryptionKey: growthBookBuilderModel.encryptionKey
+                )
+                if let encrypted = featuresModel.encryptedExperiments, !encrypted.isEmpty {
+                    experimentsUnreadable = initialExperiments == nil
+                    experimentsCacheContent = Data(encrypted.utf8)
+                } else if let experiments = initialExperiments {
+                    experimentsCacheContent = try? JSONEncoder().encode(experiments)
+                }
                 savedGroupsUnreadable = initialSavedGroups == nil
                     && !(featuresModel.encryptedSavedGroups ?? "").isEmpty
                 contextualBanditsUnreadable = initialContextualBandits == nil
@@ -421,6 +435,7 @@ protocol GrowthBookProtocol: AnyObject {
             features: initialFeatures,
             savedGroups: initialSavedGroups,
             contextualBandits: initialContextualBandits,
+            experiments: Experiment.list(from: initialExperiments),
             url: growthBookBuilderModel.url,
             forcedFeatureValues: growthBookBuilderModel.forcedFeatureValues,
             remoteGroupIds: growthBookBuilderModel.remoteGroupIds
@@ -439,7 +454,9 @@ protocol GrowthBookProtocol: AnyObject {
         // Note: when hasPreloadedPayload was reset to false above (stableSession + empty payload),
         // this block is intentionally skipped. The fallback network fetch will write to cache
         // on its first successful response.
-        if hasPreloadedPayload && !initialFeatures.isEmpty,
+        // A payload with experiments but no features counts too, and is cached as a whole.
+        let hasExperiments = initialExperiments?.array?.isEmpty == false
+        if hasPreloadedPayload && (!initialFeatures.isEmpty || hasExperiments),
            let featureData = try? JSONEncoder().encode(initialFeatures) {
             cachingManager.saveContent(fileName: Constants.featureCache, content: featureData)
             // Cache the saved groups and bandits with the features they belong to, or clear them
@@ -458,6 +475,9 @@ protocol GrowthBookProtocol: AnyObject {
             } else if !contextualBanditsUnreadable {
                 cachingManager.saveContent(fileName: Constants.contextualBanditsCache, content: Data())
             }
+            if !experimentsUnreadable {
+                cachingManager.saveContent(fileName: Constants.experimentsCache, content: experimentsCacheContent ?? Data())
+            }
         }
 
         // Pass the parsed features when the caller supplied a valid, non-empty payload,
@@ -466,7 +486,8 @@ protocol GrowthBookProtocol: AnyObject {
         let preloadedFeatures: Features? = hasPreloadedPayload ? initialFeatures : nil
         return GrowthBookSDK(contextManager: contextManager, refreshHandler: refreshHandler, logLevel: growthBookBuilderModel.logLevel, networkDispatcher: networkDispatcher, features: preloadedFeatures, cachingManager: cachingManager, ttlSeconds: ttlSeconds,
                              preloadedSavedGroupsUnreadable: savedGroupsUnreadable,
-                             preloadedContextualBanditsUnreadable: contextualBanditsUnreadable)
+                             preloadedContextualBanditsUnreadable: contextualBanditsUnreadable,
+                             preloadedExperimentsUnreadable: experimentsUnreadable)
     }
 
     /// Extracts the `contextualBandits` section from a preloaded (offline-mode) payload, decrypting
@@ -492,6 +513,22 @@ protocol GrowthBookProtocol: AnyObject {
             return contextualBandits
         }
         return model.contextualBandits
+    }
+
+    /// Extracts the `experiments` section from a preloaded (offline-mode) payload, decrypting it
+    /// first when the payload uses `encryptedExperiments`.
+    ///
+    /// Returns `nil` when the payload carries no experiments or when decryption fails.
+    private func parsePreloadedExperiments(from model: FeaturesDataModel, encryptionKey: String?) -> JSON? {
+        guard let encryptedExperiments = model.encryptedExperiments, !encryptedExperiments.isEmpty else {
+            return model.experiments
+        }
+        guard let encryptionKey, !encryptionKey.isEmpty,
+              let experiments = Crypto().getExperimentsFromEncryptedString(encryptedExperiments, encryptionKey: encryptionKey) else {
+            logger.error("Failed to decrypt experiments from preloaded payload, or no encryption key was provided")
+            return nil
+        }
+        return experiments
     }
 
     /// Extracts the `savedGroups` section from a preloaded (offline-mode) payload, decrypting it
@@ -562,6 +599,10 @@ protocol GrowthBookProtocol: AnyObject {
     /// earlier payload's section, or lock an empty one, to the preloaded features.
     private var savedGroupsAwaitRemote: Bool = false
     private var banditsAwaitRemote: Bool = false
+    /// The same two latches for the auto experiments: under stableSession, new ones mid-session could
+    /// redirect the user elsewhere.
+    private var experimentsEstablished = false
+    private var experimentsAwaitRemote = false
 
     /// Delivers what plugins have buffered, and waits for it to leave the device.
     ///
@@ -630,6 +671,7 @@ protocol GrowthBookProtocol: AnyObject {
          ttlSeconds: Int,
          preloadedSavedGroupsUnreadable: Bool = false,
          preloadedContextualBanditsUnreadable: Bool = false,
+         preloadedExperimentsUnreadable: Bool = false,
          appSavedGroups: JSON? = nil) {
         self.contextManager = contextManager
         self.refreshHandler = refreshHandler
@@ -650,6 +692,8 @@ protocol GrowthBookProtocol: AnyObject {
             banditsEstablished = !preloadedContextualBanditsUnreadable
             savedGroupsAwaitRemote = preloadedSavedGroupsUnreadable
             banditsAwaitRemote = preloadedContextualBanditsUnreadable
+            experimentsEstablished = !preloadedExperimentsUnreadable
+            experimentsAwaitRemote = preloadedExperimentsUnreadable
         }
 
         self.featureVM = FeaturesViewModel(delegate: self, dataSource: FeaturesDataSource(dispatcher: networkDispatcher), cachingManager: cachingManager, ttlSeconds: ttlSeconds, preloadedFeatures: features)
@@ -1091,6 +1135,35 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
+    func experimentsReceived(_ experiments: JSON?, isRemote: Bool) {
+        withLock {
+            let stableSession = contextManager.getGlobalConfig().stableSession
+
+            if stableSession && experimentsEstablished {
+                logger.debug("stableSession: experiments not applied — session experiments already established")
+                return
+            }
+            if !isRemote && experimentsAwaitRemote {
+                logger.debug("stableSession: cached experiments not applied — waiting for a fetched payload")
+                return
+            }
+            experimentsAwaitRemote = false
+
+            let hadExperiments = contextManager.getEvaluationData().experiments != nil
+            if experiments != nil || hadExperiments {
+                contextManager.updateEvalData { data in
+                    data.experiments = Experiment.list(from: experiments)
+                }
+                // They can bucket on attributes that no feature uses
+                refreshStickyBucketService()
+            }
+
+            if stableSession && sessionEstablished {
+                experimentsEstablished = true
+            }
+        }
+    }
+
     /// If remote eval is enabled, send needed data to backend to proceed remote evaluation.
     /// Always fetches, even while the cached results are fresh: they were evaluated for the inputs
     /// at the time, which the setters that call this have just changed.
@@ -1172,6 +1245,35 @@ protocol GrowthBookProtocol: AnyObject {
             let result = _runExperiment(experiment: experiment)
             self.subscriptions.forEach { $0(experiment, result) }
             return result
+        }
+    }
+
+    /// Runs the payload's URL redirect experiments for the URL set with `setURL(_:)`, and returns the
+    /// URL to send the user to. The SDK doesn't navigate: open the returned URL yourself.
+    ///
+    /// The experiments run in order, as with `run(experiment:)`, tracking included. The first one the
+    /// user is in decides, so call this only when the app is ready to redirect. For the redirects of
+    /// other experiments, use `getRedirectUrl(experiments:)`.
+    /// - Returns: `nil` when the user stays: no experiment applies, the user got the control, the
+    ///   redirect URL is itself targeted by the experiment, or no absolute URL is set.
+    @objc public func getRedirectUrl() -> String? {
+        withLock { getRedirectUrl(experiments: contextManager.getEvaluationData().experiments ?? []) }
+    }
+
+    /// The same as `getRedirectUrl()`, for experiments that the app defines instead of the payload's.
+    /// A redirect experiment has `urlPatterns` and variations like `["urlRedirect": "https://…"]`,
+    /// with an empty object as the control. Others are ignored.
+    ///
+    /// Saved sticky bucket assignments are loaded first. They only apply to this call when the
+    /// `StickyBucketServiceProtocol` calls back before returning, as the built-in one does.
+    /// - Parameter experiments: [Experiment], in order of priority
+    /// - Returns: `nil` when the user stays on the current URL.
+    @objc public func getRedirectUrl(experiments: [Experiment]) -> String? {
+        withLock {
+            loadStickyAssignments(for: experiments)
+            return UrlRedirects.redirectUrl(experiments: experiments,
+                                            currentUrl: contextManager.getEvaluationData().url,
+                                            run: { run(experiment: $0) })
         }
     }
 
@@ -1306,7 +1408,10 @@ protocol GrowthBookProtocol: AnyObject {
 
     func featuresAPIModelSuccessfully(model: FeaturesDataModel) {
         withLock {
-            refreshStickyBucketService(model)
+            // A locked session keeps its features and experiments, so it needs the assignments for
+            // those and not for the new payload's
+            let isLocked = contextManager.getGlobalConfig().stableSession && sessionEstablished
+            refreshStickyBucketService(isLocked ? nil : model)
         }
     }
 
@@ -1328,6 +1433,32 @@ protocol GrowthBookProtocol: AnyObject {
             self.withLock {
                 self.contextManager.updateEvalData { data in
                     data.stickyBucketAssignmentDocs = docs
+                }
+            }
+        }
+    }
+
+    /// Adds the assignments that `experiments` bucket on. The regular refresh only covers the features
+    /// and experiments of the payload, and running without a saved document would overwrite it.
+    private func loadStickyAssignments(for experiments: [Experiment]) {
+        guard let service = contextManager.getGlobalConfig().stickyBucketService else { return }
+
+        let evalData = contextManager.getEvaluationData()
+        var missing: [String: String] = [:]
+        for attribute in experiments.flatMap({ [$0.hashAttribute ?? "id", $0.fallbackAttribute] }).compactMap({ $0 }) {
+            let value = Utils.getHashAttribute(attr: attribute, attributes: evalData.attributes).hashValue
+            if !value.isEmpty, evalData.stickyBucketAssignmentDocs?["\(attribute)||\(value)"] == nil {
+                missing[attribute] = value
+            }
+        }
+        guard !missing.isEmpty else { return }
+
+        service.getAllAssignments(attributes: missing) { [weak self] docs, _ in
+            guard let self, let docs, !docs.isEmpty else { return }
+            self.withLock {
+                self.contextManager.updateEvalData { data in
+                    // What is already in memory is newer
+                    data.stickyBucketAssignmentDocs = (data.stickyBucketAssignmentDocs ?? [:]).merging(docs) { current, _ in current }
                 }
             }
         }

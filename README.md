@@ -308,6 +308,10 @@ class Experiment {
     let phase: String?
     /// URLs the experiment runs on
     let urlPatterns: [UrlTarget]?
+    /// Whether a URL redirect keeps the query parameters of the current URL
+    let persistQueryString: Bool?
+    /// "draft" and "stopped" experiments include nobody, except through overrides and, once stopped, `force`
+    let status: String?
 }
 
 /// The result of running an Experiment given a specific Context
@@ -533,6 +537,33 @@ let result = sdkInstance.run(experiment: experiment)
 Once a URL is set, a query parameter named after an experiment forces its variation: `?pricing-page=1`. This also applies to experiments in feature rules, and takes precedence over `setForcedVariations`.
 
 With Remote Evaluation, the URL is sent to the server, query string included. Remove personal data or tokens from it before calling `setURL`.
+
+### URL Redirects
+
+A URL redirect (split-URL) experiment sends each variation to its own URL. The SDK decides where the user goes, and your app opens the URL, for example in a web view:
+
+```swift
+sdkInstance.setURL("https://example.com/home")
+if let redirect = sdkInstance.getRedirectUrl(), let url = URL(string: redirect) {
+    webView.load(URLRequest(url: url))
+}
+```
+
+- `getRedirectUrl()` runs the redirect experiments of your payload in order. The first one the user is in decides, and is tracked. Call it only when you are ready to redirect.
+- It returns `nil` when the user should stay on the current URL. This includes a redirect to a URL that the experiment targets itself.
+- With `persistQueryString`, the query parameters of the current URL are kept, unless the redirect URL sets the same ones.
+
+GrowthBook sends redirect experiments only to SDKs it lists as supporting them, which this SDK isn't yet. Until then, define them in your app:
+
+```swift
+let experiment = Experiment(
+    key: "home-page",
+    variations: [[:], ["urlRedirect": "https://example.com/home-new"]],
+    urlPatterns: [UrlTarget(type: .simple, pattern: "example.com/home")],
+    persistQueryString: true
+)
+let redirect = sdkInstance.getRedirectUrl(experiments: [experiment])
+```
 
 ## Contextual Bandits
 

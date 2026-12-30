@@ -7,12 +7,13 @@ import Foundation
     var dateUpdated: String?
     var savedGroups: JSON?
     var encryptedSavedGroups: String?
-    var experiments: [Experiment]?
+    /// Auto experiments. Kept as JSON, which is also how they are cached: see `Experiment.list(from:)`.
+    var experiments: JSON?
     var encryptedExperiments: String?
     var contextualBandits: JSON?
     var encryptedContextualBandits: String?
 
-    init(features: Features? = nil, encryptedFeatures: String? = nil, dateUpdated: String? = nil, savedGroups: JSON? = nil, encryptedSavedGroups: String? = nil, experiments: [Experiment]? = nil, encryptedExperiments: String? = nil, contextualBandits: JSON? = nil, encryptedContextualBandits: String? = nil) {
+    init(features: Features? = nil, encryptedFeatures: String? = nil, dateUpdated: String? = nil, savedGroups: JSON? = nil, encryptedSavedGroups: String? = nil, experiments: JSON? = nil, encryptedExperiments: String? = nil, contextualBandits: JSON? = nil, encryptedContextualBandits: String? = nil) {
         self.features = features
         self.encryptedFeatures = encryptedFeatures
         self.dateUpdated = dateUpdated

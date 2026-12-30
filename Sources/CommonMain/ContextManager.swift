@@ -174,7 +174,7 @@ import Foundation
   ///
   /// This method creates:
   /// - `ClientOptions` from `globalConfig`
-  /// - `GlobalContext` from `evalData.features`, `evalData.savedGroups` and `evalData.contextualBandits`
+  /// - `GlobalContext` from the features, experiments, saved groups and contextual bandits of `evalData`
   /// - `UserContext` from `evalData` (attributes, forced variations, etc.)
   /// - A fresh `StackContext` (reset state)
   ///
@@ -195,10 +195,10 @@ import Foundation
       pluginRegistry: globalConfig.pluginRegistry
     )
     
-    // GlobalContext is created from evalData.features, evalData.savedGroups and
-    // evalData.contextualBandits
+    // GlobalContext is created from the payload sections in evalData
     let globalContext = GlobalContext(
       features: evalData.features,
+      experiments: evalData.experiments,
       savedGroups: evalData.savedGroups,
       contextualBandits: evalData.contextualBandits
     )

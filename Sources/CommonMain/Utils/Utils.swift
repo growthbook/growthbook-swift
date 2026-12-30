@@ -322,7 +322,7 @@ public class Utils {
         var attributes: Set<String> = []
         
         let features = data?.features ?? context.globalContext.features
-        let experiments = data?.experiments ?? context.globalContext.experiments
+        let experiments = Experiment.list(from: data?.experiments) ?? context.globalContext.experiments
         
         features.keys.forEach({ id in
             let feature = features[id]

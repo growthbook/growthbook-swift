@@ -13,6 +13,8 @@ protocol FeaturesFlowDelegate: AnyObject {
     func contextualBanditsCleared(isRemote: Bool)
     /// A payload arrived that carries no saved groups at all — neither plain nor encrypted.
     func savedGroupsCleared(isRemote: Bool)
+    /// The payload's auto experiments, or `nil` when it has none.
+    func experimentsReceived(_ experiments: JSON?, isRemote: Bool)
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool)
     /// A reply to the newest remote-eval request arrived. Called inside `performLocked` and before the
     /// reply is read, so an unusable one still reports `featuresFetchFailed` afterwards.
@@ -29,6 +31,8 @@ extension FeaturesFlowDelegate {
     func savedGroupsCleared(isRemote: Bool) {}
     /// Default no-op: only GrowthBookSDK retries failed remote evaluations.
     func remoteEvalReplyReceived() {}
+    /// Default no-op: only GrowthBookSDK owns experiment state.
+    func experimentsReceived(_ experiments: JSON?, isRemote: Bool) {}
     func performLocked(_ body: () -> Void) { body() }
 }
 
@@ -140,6 +144,23 @@ class FeaturesViewModel {
             delegate?.featuresFetchFailed(error: error, isRemote: isRemote)
             occurredError = error
             if logging { logger.info("Cache directory is empty. Nothing to fetch.") }
+        }
+
+        // As the sections below, except that experiments are an array
+        if let experimentsData = manager.getContent(fileName: Constants.experimentsCache) {
+            if experimentsData.isEmpty {
+                delegate?.experimentsReceived(nil, isRemote: false)
+            } else if let experiments = try? JSONDecoder().decode(JSON.self, from: experimentsData),
+                      experiments.type == .array {
+                delegate?.experimentsReceived(experiments, isRemote: false)
+            } else if let encryptionKey, !encryptionKey.isEmpty,
+                      let encryptedString = String(data: experimentsData, encoding: .utf8),
+                      let experiments = Crypto().getExperimentsFromEncryptedString(encryptedString, encryptionKey: encryptionKey) {
+                delegate?.experimentsReceived(experiments, isRemote: false)
+            } else {
+                occurredError = occurredError ?? .failedEncryptedExperiments
+                if logging { logger.error("Failed get experiments from cached experiments") }
+            }
         }
 
         // Saved groups and bandits are cached as plain JSON when the payload had them unencrypted,
@@ -327,6 +348,24 @@ class FeaturesViewModel {
                 // launch doesn't pair these features with an earlier payload's groups.
                 manager.saveContent(fileName: Constants.savedGroupsCache, content: Data())
                 delegate?.savedGroupsCleared(isRemote: true)
+            }
+
+            // Before the bandits, which return on an error
+            if let encryptedExperiments = jsonPetitions.encryptedExperiments, !encryptedExperiments.isEmpty {
+                if let encryptionKey, !encryptionKey.isEmpty,
+                   let experiments = Crypto().getExperimentsFromEncryptedString(encryptedExperiments, encryptionKey: encryptionKey) {
+                    manager.saveContent(fileName: Constants.experimentsCache, content: Data(encryptedExperiments.utf8))
+                    delegate?.experimentsReceived(experiments, isRemote: true)
+                } else {
+                    // The earlier experiments stay, here and in the cache, as for the other sections
+                    occurredError = .failedEncryptedExperiments
+                    logger.error("Failed get experiments from encrypted experiments")
+                }
+            } else {
+                // Empty without experiments, so that a later launch doesn't read an earlier payload's
+                let content = jsonPetitions.experiments.flatMap { try? JSONEncoder().encode($0) }
+                manager.saveContent(fileName: Constants.experimentsCache, content: content ?? Data())
+                delegate?.experimentsReceived(jsonPetitions.experiments, isRemote: true)
             }
 
             if let encryptedContextualBandits = jsonPetitions.encryptedContextualBandits, !encryptedContextualBandits.isEmpty {
