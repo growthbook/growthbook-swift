@@ -49,6 +49,12 @@ import Foundation
     /// URLs the experiment runs on, matched against the URL set with `GrowthBookSDK.setURL(_:)`.
     /// `nil` means every URL; an empty array matches none.
     public let urlPatterns: [UrlTarget]?
+    /// Whether a URL redirect keeps the query parameters of the current URL. See
+    /// `GrowthBookSDK.getRedirectUrl()`.
+    public let persistQueryString: Bool?
+    /// `"draft"` and `"stopped"` experiments include nobody, except through overrides and, once
+    /// stopped, `force`. Other values have no effect.
+    public let status: String?
     /// The contextual bandit leaf selected for this user, when the originating feature rule
     /// referenced a contextual bandit. Set during evaluation, not part of the API payload.
     ///
@@ -78,7 +84,9 @@ import Foundation
                 name: String? = nil,
                 phase: String? = nil,
                 customFields: [String: Any]? = nil,
-                urlPatterns: [UrlTarget]? = nil) {
+                urlPatterns: [UrlTarget]? = nil,
+                persistQueryString: Bool? = nil,
+                status: String? = nil) {
         self.key = key
         self.variations = JSON(variations).arrayValue
         if let namespace = namespace {
@@ -112,6 +120,8 @@ import Foundation
             self.customFields = nil
         }
         self.urlPatterns = urlPatterns
+        self.persistQueryString = persistQueryString
+        self.status = status
     }
 
     init(key: String,
@@ -136,7 +146,9 @@ import Foundation
          name: String? = nil,
          phase: String? = nil,
          customFields: [String: JSON]? = nil,
-         urlPatterns: [UrlTarget]? = nil) {
+         urlPatterns: [UrlTarget]? = nil,
+         persistQueryString: Bool? = nil,
+         status: String? = nil) {
         self.key = key
         self.variations = variations
         self.namespace = namespace
@@ -160,6 +172,8 @@ import Foundation
         self.phase = phase
         self.customFields = customFields
         self.urlPatterns = urlPatterns
+        self.persistQueryString = persistQueryString
+        self.status = status
     }
 
     init(json: [String: JSON]) {
@@ -220,6 +234,15 @@ import Foundation
         customFields = json["customFields"]?.dictionaryValue
 
         urlPatterns = json["urlPatterns"]?.array?.map { UrlTarget(json: $0.dictionaryValue) }
+
+        persistQueryString = json["persistQueryString"]?.bool
+
+        status = json["status"]?.string
+    }
+
+    /// Reads the `experiments` section of a payload.
+    static func list(from json: JSON?) -> [Experiment]? {
+        json?.array?.compactMap { $0.dictionary.map(Experiment.init(json:)) }
     }
 }
 

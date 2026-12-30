@@ -144,9 +144,12 @@ class Crypto: CryptoProtocol {
         decryptToJSON(encryptedString: encryptedString, encryptionKey: encryptionKey)
     }
 
+    func getExperimentsFromEncryptedString(_ encryptedString: String, encryptionKey: String) -> JSON? {
+        decryptToJSON(encryptedString: encryptedString, encryptionKey: encryptionKey)
+    }
+
     /// Decrypts an `iv.cipherText` payload and decodes the plaintext as an arbitrary JSON value.
-    /// Shared by the `savedGroups` and `contextualBandits` payload sections, both of which are
-    /// opaque JSON objects rather than typed models.
+    /// Shared by the payload sections that are kept as JSON rather than typed models.
     private func decryptToJSON(encryptedString: String, encryptionKey: String) -> JSON? {
         let decoder = JSONDecoder()
         let arrayEncryptedString = encryptedString.components(separatedBy: ".")

@@ -19,6 +19,8 @@ struct WhatwgURL {
     private static let specialQuerySet = querySet.union("'".utf8)
     private static let pathSet = querySet.union("?^`{}".utf8)
     private static let userinfoSet = pathSet.union("/:;=@[\\]|".utf8)
+    /// Printable ASCII other than letters, digits, `*-._` and the space, which becomes `+`
+    private static let formSet = Set("!\"#$%&'()+,/:;<=>?@[\\]^`{|}~".utf8)
     private static let forbiddenHost = Set("\0\t\n\r #/:<>?@[\\]^|".utf8)
 
     private var scheme: String
@@ -111,6 +113,13 @@ struct WhatwgURL {
             let parts = pair.split(separator: UInt8(ascii: "="), maxSplits: 1, omittingEmptySubsequences: false)
             return (Self.formDecode(parts[0]), parts.count > 1 ? Self.formDecode(parts[1]) : "")
         }
+    }
+
+    /// As changing `URL.searchParams`, which writes the whole query again, form-encoded.
+    mutating func setSearchParams(_ params: [(name: String, value: String)]) {
+        query = params.isEmpty ? nil : params
+            .map { Self.formEncode($0.name) + "=" + Self.formEncode($0.value) }
+            .joined(separator: "&")
     }
 
     // MARK: - Parsing
@@ -469,6 +478,11 @@ struct WhatwgURL {
             }
         }
         return output
+    }
+
+    /// Encodes one `application/x-www-form-urlencoded` name or value.
+    private static func formEncode(_ input: String) -> String {
+        encode(input.utf8, formSet).replacingOccurrences(of: " ", with: "+")
     }
 
     /// Decodes one `application/x-www-form-urlencoded` name or value.
