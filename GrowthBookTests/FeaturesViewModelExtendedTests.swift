@@ -35,6 +35,8 @@ class FeaturesViewModelExtendedTests: XCTestCase {
         }
         func contextualBanditsFetchFailed(error: SDKError, isRemote: Bool) { failCount += 1 }
         func featuresAPIModelSuccessfully(model: FeaturesDataModel) {}
+        func remoteEvalReplyReceived() {}
+        func performLocked(_ body: () -> Void) { body() }
 
         // featuresUpdateIsComplete
         
@@ -45,6 +47,43 @@ class FeaturesViewModelExtendedTests: XCTestCase {
             featuresUpdateIsCompleteArguments += [(error, isRemote)]
             featuresUpdateIsCompleteCallCount += 1
         }
+    }
+
+    /// Runs `afterUnlock` each time the lock is released, where another thread could step in.
+    private class InterleavingCapture: Capture {
+        var remoteEvalFailed = false
+        var afterUnlock: () -> Void = {}
+
+        override func remoteEvalReplyReceived() { remoteEvalFailed = false }
+        override func performLocked(_ body: () -> Void) {
+            body()
+            afterUnlock()
+        }
+        override func featuresFetchFailed(error: SDKError, isRemote: Bool) { remoteEvalFailed = true }
+    }
+
+    func testOlderRemoteEvalReplyDoesNotHideANewerFailure() {
+        let client = MockNetworkClient(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let delegate = InterleavingCapture()
+        let manager = CachingManager(apiKey: UUID().uuidString)
+        let vm = FeaturesViewModel(delegate: delegate, dataSource: FeaturesDataSource(dispatcher: client),
+                                   cachingManager: manager, ttlSeconds: 60, preloadedFeatures: [:])
+        let fetch = { vm.fetchFeatures(apiUrl: "https://host.com/eval", remoteEval: true, force: true) }
+
+        // The first unlock follows numbering the request, the second one checking its reply
+        var unlocks = 0
+        delegate.afterUnlock = {
+            unlocks += 1
+            guard unlocks == 2 else { return }
+            client.successResponse = nil
+            client.error = URLError(.notConnectedToInternet)
+            fetch()
+        }
+        fetch()
+
+        XCTAssertEqual(client.callCount, 2)
+        XCTAssertTrue(delegate.remoteEvalFailed)
+        manager.clearCache()
     }
 
     private func makeVM(

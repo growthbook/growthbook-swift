@@ -14,6 +14,9 @@ protocol FeaturesFlowDelegate: AnyObject {
     /// A payload arrived that carries no saved groups at all — neither plain nor encrypted.
     func savedGroupsCleared(isRemote: Bool)
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool)
+    /// A reply to the newest remote-eval request arrived. Called inside `performLocked` and before the
+    /// reply is read, so an unusable one still reports `featuresFetchFailed` afterwards.
+    func remoteEvalReplyReceived()
     /// Runs `body` under the lock that guards the delegate's state, so a check and the update it
     /// guards can't interleave with other updates.
     func performLocked(_ body: () -> Void)
@@ -24,6 +27,8 @@ extension FeaturesFlowDelegate {
     func contextualBanditsCleared(isRemote: Bool) {}
     /// Default no-op: only GrowthBookSDK owns saved-group state.
     func savedGroupsCleared(isRemote: Bool) {}
+    /// Default no-op: only GrowthBookSDK retries failed remote evaluations.
+    func remoteEvalReplyReceived() {}
     func performLocked(_ body: () -> Void) { body() }
 }
 
@@ -197,11 +202,15 @@ class FeaturesViewModel {
             }
             dataSource.fetchRemoteEval(apiUrl: apiUrl, params: payload) { [request] result in
                 // Replies can arrive out of order; only the newest request's inputs are current.
-                // Only the check runs under the lock, so evaluations on other threads don't wait
+                // Only this check runs under the lock, so evaluations on other threads don't wait
                 // for the reply to be decoded and cached. A superseded reply is dropped silently:
                 // reporting it would tell refreshHandler about a refresh that applied nothing.
                 var isCurrent = false
-                self.performLocked { isCurrent = request == self.latestRemoteEvalRequest }
+                self.performLocked {
+                    isCurrent = request == self.latestRemoteEvalRequest
+                    // Under the same lock, or it could hide the failure of a newer request
+                    if isCurrent, case .success = result { self.delegate?.remoteEvalReplyReceived() }
+                }
                 guard isCurrent else { return }
                 switch result {
                 case .success(let data):

@@ -25,6 +25,7 @@ class FeaturesDataSource {
             payload["attributes"] = params.attributes?.object
             payload["forcedFeatures"] = params.forcedFeatures?.arrayObject
             payload["forcedVariations"] = params.forcedVariations?.object
+            payload["url"] = params.url
         }
                  
         dispatcher.consumePOSTRequest(url: apiUrl, params: payload) { data in

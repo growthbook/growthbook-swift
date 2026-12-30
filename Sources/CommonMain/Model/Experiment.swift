@@ -46,6 +46,9 @@ import Foundation
     public let phase: String?
     /// Custom fields defined in the GrowthBook UI
     public let customFields: [String: JSON]?
+    /// URLs the experiment runs on, matched against the URL set with `GrowthBookSDK.setURL(_:)`.
+    /// `nil` means every URL; an empty array matches none.
+    public let urlPatterns: [UrlTarget]?
     /// The contextual bandit leaf selected for this user, when the originating feature rule
     /// referenced a contextual bandit. Set during evaluation, not part of the API payload.
     ///
@@ -74,7 +77,8 @@ import Foundation
                 seed: String? = nil,
                 name: String? = nil,
                 phase: String? = nil,
-                customFields: [String: Any]? = nil) {
+                customFields: [String: Any]? = nil,
+                urlPatterns: [UrlTarget]? = nil) {
         self.key = key
         self.variations = JSON(variations).arrayValue
         if let namespace = namespace {
@@ -107,6 +111,7 @@ import Foundation
         } else {
             self.customFields = nil
         }
+        self.urlPatterns = urlPatterns
     }
 
     init(key: String,
@@ -130,7 +135,8 @@ import Foundation
          seed: String? = nil,
          name: String? = nil,
          phase: String? = nil,
-         customFields: [String: JSON]? = nil) {
+         customFields: [String: JSON]? = nil,
+         urlPatterns: [UrlTarget]? = nil) {
         self.key = key
         self.variations = variations
         self.namespace = namespace
@@ -153,6 +159,7 @@ import Foundation
         self.name = name
         self.phase = phase
         self.customFields = customFields
+        self.urlPatterns = urlPatterns
     }
 
     init(json: [String: JSON]) {
@@ -211,6 +218,8 @@ import Foundation
         phase = json["phase"]?.stringValue
 
         customFields = json["customFields"]?.dictionaryValue
+
+        urlPatterns = json["urlPatterns"]?.array?.map { UrlTarget(json: $0.dictionaryValue) }
     }
 }
 

@@ -14,6 +14,13 @@ class ExperimentEvaluator {
             return getExperimentResult(gbContext: context, experiment: experiment, variationIndex: -1, hashUsed: false, featureId: featureId)
         }
         
+        // URL targeting. Before the overrides, so that they can't add a user on a page the experiment doesn't run on
+        if let urlPatterns = experiment.urlPatterns,
+           !UrlTargeting.isTargeted(url: context.options.url ?? "", targets: urlPatterns) {
+            logger.info("Skip because of url targeting")
+            return getExperimentResult(gbContext: context, experiment: experiment, variationIndex: -1, hashUsed: false, featureId: featureId)
+        }
+
         // Query string overrides
         let override = Utils.getQueryStringOverride(
             id: experiment.key,

@@ -272,6 +272,15 @@ protocol GrowthBookProtocol: AnyObject {
         return self
     }
 
+    /// Sets the URL that `Experiment.urlPatterns` and query string overrides apply to. See
+    /// `GrowthBookSDK.setURL(_:)`.
+    /// - Parameter url: String
+    /// - Returns: GrowthBookBuilder
+    @objc public func setURL(_ url: String) -> GrowthBookBuilder {
+        growthBookBuilderModel.url = url
+        return self
+    }
+
     /// Registers a plugin that will receive experiment and feature evaluation events.
     /// - Parameter plugin: Any object conforming to `GrowthBookPlugin`.
     /// - Returns: GrowthBookBuilder
@@ -412,7 +421,7 @@ protocol GrowthBookProtocol: AnyObject {
             features: initialFeatures,
             savedGroups: initialSavedGroups,
             contextualBandits: initialContextualBandits,
-            url: nil,
+            url: growthBookBuilderModel.url,
             forcedFeatureValues: growthBookBuilderModel.forcedFeatureValues,
             remoteGroupIds: growthBookBuilderModel.remoteGroupIds
         )
@@ -523,6 +532,8 @@ protocol GrowthBookProtocol: AnyObject {
     private var featureVM: FeaturesViewModel!
     private var forcedFeatures: JSON = JSON()
     private var attributeOverrides: JSON = JSON()
+    /// True while the features are from before a remote evaluation that failed.
+    private var remoteEvalFailed = false
     /// Saved groups the app supplied through `Context`. Used when a payload has none, so they
     /// aren't dropped (JS also keeps its saved groups when a payload has none).
     private var appSavedGroups: JSON?
@@ -924,7 +935,14 @@ protocol GrowthBookProtocol: AnyObject {
         }
     }
 
-    func featuresFetchFailed(error: SDKError, isRemote: Bool) {}
+    func featuresFetchFailed(error: SDKError, isRemote: Bool) {
+        guard isRemote else { return }
+        withLock { remoteEvalFailed = contextManager.getGlobalConfig().remoteEval }
+    }
+
+    func remoteEvalReplyReceived() {
+        withLock { remoteEvalFailed = false }
+    }
 
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) {
         withLock {
@@ -1093,10 +1111,11 @@ protocol GrowthBookProtocol: AnyObject {
                 logger.debug("stableSession: remote evaluation not refreshed — session features already established")
                 return
             }
+            if force { remoteEvalFailed = false }
             let forcedFeaturesArray = convertForcedFeaturesToArray(evalData.forcedFeatureValues)
             let forcedFeaturesJson = JSON(forcedFeaturesArray ?? [])
 
-            let payload = RemoteEvalParams(attributes: evalData.evaluationAttributes, forcedFeatures: forcedFeaturesJson, forcedVariations: evalData.forcedVariations)
+            let payload = RemoteEvalParams(attributes: evalData.evaluationAttributes, forcedFeatures: forcedFeaturesJson, forcedVariations: evalData.forcedVariations, url: evalData.url)
             featureVM.fetchFeatures(apiUrl: contextManager.getRemoteEvalUrl(), remoteEval: globalConfig.remoteEval, payload: payload, force: force)
         }
     }
@@ -1198,6 +1217,28 @@ protocol GrowthBookProtocol: AnyObject {
     /// The ids of the remote saved groups the user is in, or nil while unresolved.
     @objc public func getRemoteGroupIds() -> [String]? {
         withLock { contextManager.getEvaluationData().remoteGroupIds }
+    }
+
+    /// Sets the current URL, for example when a deep link opens or a web view navigates. Experiments
+    /// with `urlPatterns` run only on the URLs they target, and a query parameter named after an
+    /// experiment forces its variation (`?my-experiment=1`). Applies from the next evaluation on.
+    ///
+    /// In remote-eval mode a new URL is sent to the server, query string included, and triggers a
+    /// fresh remote evaluation, except under stableSession once the session is established (see
+    /// `refreshForRemoteEval`). Setting the same URL again does nothing, unless the last remote
+    /// evaluation failed: it is then retried.
+    /// - Parameter url: String?
+    @objc public func setURL(_ url: String?) {
+        withLock {
+            // Compared by code units: strings that are equal in Swift can be different URLs
+            let current = contextManager.getEvaluationData().url
+            let isSame = url.map { Array($0.utf16) } == current.map { Array($0.utf16) }
+            guard !isSame || remoteEvalFailed else { return }
+            self.contextManager.updateEvalData { data in
+                data.url = url
+            }
+            self.refreshForRemoteEval()
+        }
     }
 
     /// The setAttributes method replaces the Map of user attributes that are used to assign variations

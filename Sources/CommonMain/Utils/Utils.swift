@@ -415,59 +415,41 @@ public class Utils {
         )
     }
     
-    static func parseQueryString(_ queryString: String?) -> [String: String] {
-        var map: [String: String] = [:]
-        
-        guard let queryString = queryString, !queryString.isEmpty else {
-            return map
-        }
-        
-        let params = queryString.split(separator: "&")
-        for param in params {
-            let keyValuePair = param.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            
-            guard let name = keyValuePair.first?.removingPercentEncoding,
-                  !name.isEmpty else {
-                continue
-            }
-            
-            let value = keyValuePair.count > 1
-            ? keyValuePair[1].removingPercentEncoding ?? ""
-            : ""
-            
-            map[name] = value
-        }
-        
-        return map
-    }
-    
-    static func getQueryStringOverride(id: String, url: URL, numberOfVariations: Int) -> Int? {
-        let queryMap = parseQueryString(url.query)
-        
-        guard let possibleValue = queryMap[id] else {
-            return nil
-        }
-        
-        if let variationValue = Int(possibleValue),
-           variationValue >= 0 && variationValue < numberOfVariations {
-            return variationValue
-        } else {
-            return nil
-        }
-    }
-    
+    /// The variation that a query parameter named `id` forces. As in the JS SDK, the string is read
+    /// without parsing it as a URL, the name is compared undecoded and the first match decides.
     static func getQueryStringOverride(id: String, urlString: String?, numberOfVariations: Int) -> Int? {
-        guard let urlString = urlString, !urlString.isEmpty else {
-            return nil
+        // Split by scalar: a character can also include a combining mark after the delimiter
+        func split(_ text: Substring.UnicodeScalarView, _ separator: Unicode.Scalar) -> [Substring.UnicodeScalarView] {
+            text.split(separator: separator, omittingEmptySubsequences: false)
         }
-        
-        guard let url = URL(string: urlString) else {
-            return nil
+        let parts = split(Substring(urlString ?? "").unicodeScalars, "?")
+        guard parts.count > 1 else { return nil }
+
+        for pair in split(split(parts[1], "#")[0], "&") {
+            let nameAndValue = split(pair, "=")
+            guard Common.sameCodeUnits(String(nameAndValue[0]), id) else { continue }
+            guard nameAndValue.count > 1, let variation = parseInt(nameAndValue[1]),
+                  (0..<numberOfVariations).contains(variation) else { return nil }
+            return variation
         }
-        
-        return getQueryStringOverride(id: id, url: url, numberOfVariations: numberOfVariations)
+        return nil
     }
-    
+
+    /// JavaScript's `parseInt`: skips leading whitespace, takes a sign and a `0x` prefix, and ignores
+    /// what follows the number.
+    /// - Returns: `nil` when there is no number or it doesn't fit an `Int`.
+    private static func parseInt(_ text: Substring.UnicodeScalarView) -> Int? {
+        var rest = text.drop { ($0.properties.isWhitespace && $0 != "\u{85}") || $0 == "\u{FEFF}" }
+        let isNegative = rest.first == "-"
+        if isNegative || rest.first == "+" { rest = rest.dropFirst() }
+
+        let isHex = rest.starts(with: "0x".unicodeScalars) || rest.starts(with: "0X".unicodeScalars)
+        let digits = (isHex ? rest.dropFirst(2) : rest).prefix {
+            isHex ? $0.properties.isASCIIHexDigit : ("0"..."9").contains($0)
+        }
+        return Int(String(digits), radix: isHex ? 16 : 10).map { isNegative ? -$0 : $0 }
+    }
+
     /// Creates an EvalContext from a Context object.
     /// 
     /// - Deprecated: This method is deprecated. Use `ContextManager.getEvalContext()` instead.

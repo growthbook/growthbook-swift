@@ -137,6 +137,49 @@ public struct VariationMeta: Codable {
     }
 }
 
+/// How `UrlTarget.pattern` is written
+public enum UrlTargetType: String, Codable {
+    /// A URL or path, with `*` as a wildcard
+    case simple
+    /// A regular expression, searched for in the full URL and in the URL without its origin
+    case regex
+    /// A type this SDK version doesn't know. Never matches.
+    case unknown
+}
+
+/// A rule of `Experiment.urlPatterns`
+public struct UrlTarget: Codable {
+    /// `false` keeps matching URLs out of the experiment
+    public let include: Bool
+    public let type: UrlTargetType
+    public let pattern: String
+
+    public init(type: UrlTargetType, pattern: String, include: Bool = true) {
+        self.include = include
+        self.type = type
+        self.pattern = pattern
+    }
+
+    init(json: [String: JSON]) {
+        self.init(type: json["type"]?.string, pattern: json["pattern"]?.string, include: json["include"]?.bool)
+    }
+
+    /// Lenient, as a rule that can't be read must not fail the whole payload.
+    public init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        self.init(type: try? container?.decode(String.self, forKey: .type),
+                  pattern: try? container?.decode(String.self, forKey: .pattern),
+                  include: try? container?.decode(Bool.self, forKey: .include))
+    }
+
+    /// A rule without a pattern never matches, like one of an unknown type.
+    private init(type: String?, pattern: String?, include: Bool?) {
+        self.include = include ?? true
+        self.type = pattern == nil ? .unknown : type.flatMap(UrlTargetType.init(rawValue:)) ?? .unknown
+        self.pattern = pattern ?? ""
+    }
+}
+
 public struct Track: Codable {
     public let experiment: Experiment?
     public let result: ExperimentResult?

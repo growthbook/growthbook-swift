@@ -306,6 +306,8 @@ class Experiment {
     let name: String?
     /// Id of the current experiment phase
     let phase: String?
+    /// URLs the experiment runs on
+    let urlPatterns: [UrlTarget]?
 }
 
 /// The result of running an Experiment given a specific Context
@@ -504,6 +506,33 @@ Conditions read the ids as the `__gb_remoteGroupIds` attribute, and remote evalu
 
 Leave the ids unset (or pass `nil`) while they are unresolved: rules that use remote groups then fail, including "not in group" rules, and one warning is logged. Pass an empty array only when the user is in no group, because that is what lets "not in group" rules match.
 
+
+## URL Targeting
+
+An experiment with `urlPatterns` runs only on the URLs they target. Tell the SDK the current URL, for example when a deep link opens or a web view navigates:
+
+```swift
+sdkInstance.setURL("https://example.com/pricing") // or .setURL(...) on GrowthBookBuilder
+
+let experiment = Experiment(
+    key: "pricing-page",
+    variations: ["control", "new"],
+    urlPatterns: [
+        UrlTarget(type: .simple, pattern: "example.com/pricing*"),
+        UrlTarget(type: .regex, pattern: "/pricing/internal", include: false)
+    ]
+)
+let result = sdkInstance.run(experiment: experiment)
+```
+
+- `.simple` patterns match a URL or path, with `*` as a wildcard. `.regex` patterns are searched for in the full URL and in the URL without its origin.
+- A matching rule with `include: false` always keeps the user out. Otherwise at least one include rule must match, if there are any.
+- While no URL is set, patterns with a host don't match, but patterns for any host that cover the path `/`, such as `/*`, do.
+- Regular expressions use JavaScript syntax, except that lookbehinds must have a bounded length. Those that are still running 0.25 seconds after the experiment's URL check started are stopped and don't match.
+
+Once a URL is set, a query parameter named after an experiment forces its variation: `?pricing-page=1`. This also applies to experiments in feature rules, and takes precedence over `setForcedVariations`.
+
+With Remote Evaluation, the URL is sent to the server, query string included. Remove personal data or tokens from it before calling `setURL`.
 
 ## Contextual Bandits
 
