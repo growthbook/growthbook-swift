@@ -36,6 +36,8 @@ class FeaturesViewModel: @unchecked Sendable {
     let manager: CachingLayer
     internal var sseHandler: SSEHandler?
     private let ttlSeconds: Int
+    /// Written from network callbacks and read by whichever thread asks for a refresh.
+    /// Read and written only inside `performLocked`.
     private var expiresAt: TimeInterval?
     /// Numbers remote-eval requests, so a reply for older inputs never replaces a newer one's.
     /// Read and written only inside `delegate.performLocked`.
@@ -56,14 +58,16 @@ class FeaturesViewModel: @unchecked Sendable {
     
     
     private func isCacheExpired() -> Bool {
-        guard let expiresAt = expiresAt else {
+        var currentExpiresAt: TimeInterval?
+        performLocked { currentExpiresAt = expiresAt }
+        guard let expiresAt = currentExpiresAt else {
             return true
         }
         return Date().timeIntervalSince1970 >= expiresAt
     }
     
     private func refreshExpiresAt() {
-        expiresAt = Date().timeIntervalSince1970 + Double(ttlSeconds)
+        performLocked { expiresAt = Date().timeIntervalSince1970 + Double(ttlSeconds) }
     }
     
     func connectBackgroundSync(sseUrl: String) {

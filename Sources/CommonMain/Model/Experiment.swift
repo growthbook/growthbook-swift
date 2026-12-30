@@ -1,6 +1,11 @@
 import Foundation
 
 /// Defines a single experiment
+///
+/// The `@unchecked Sendable` conformance rests on a convention the compiler does not check: the
+/// `var` properties are not synchronised, so treat an experiment as immutable once it has been
+/// passed to the SDK or to another thread. The SDK itself only changes experiments it has just
+/// created, before handing them out.
 @objc public class Experiment: NSObject, Codable, @unchecked Sendable {
     /// The globally unique tracking key for the experiment
     public let key: String
@@ -215,6 +220,10 @@ import Foundation
 }
 
 /// The result of running an Experiment given a specific Context
+///
+/// As with `Experiment`, the `var` properties are not synchronised and `@unchecked Sendable` relies
+/// on nobody changing them once the result is shared. The SDK fills them in while building the
+/// result, before handing it out; treat a result you receive as immutable.
 @objc public class ExperimentResult: NSObject, Codable, @unchecked Sendable {
     /// Whether or not the user is part of the experiment
     public let inExperiment: Bool

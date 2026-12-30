@@ -160,17 +160,19 @@ public struct TrackData: Codable, Sendable {
 }
 
 /// Object used for mutual exclusion and filtering users out of experiments based on random hashes.
+///
+/// Immutable after init, which is what the `@unchecked Sendable` conformance rests on.
 @objc public class Filter: NSObject, Codable, @unchecked Sendable {
     /// The attribute to use (default to `"id"`)
-    var attribute: String?
+    let attribute: String?
     /// The seed used in the hash
-    var seed: String
+    let seed: String
     /// The hash version to use (default to `2`)
-    var hashVersion: Float
+    let hashVersion: Float
     /// Array of ranges that are included
-    var ranges: [BucketRange]
+    let ranges: [BucketRange]
     
-    var fallbackAttribute: String?
+    let fallbackAttribute: String?
     
     init(attribute: String?, seed: String, hashVersion: Float, ranges: [BucketRange], fallbackAttribute: String?) {
         self.attribute = attribute
@@ -187,5 +189,6 @@ public struct TrackData: Codable, Sendable {
         self.ranges = json["ranges"]?.map({ key, value in
             BucketRange(json: value)
         }) ?? []
+        self.fallbackAttribute = nil
     }
 }
