@@ -371,4 +371,35 @@ class GrowthBookSDKTests: XCTestCase {
 
         XCTAssertTrue(sdk.isOn(feature: "onboarding"))
     }
+
+    // MARK: - Sharing one instance between threads
+
+    /// Run with `--sanitize=thread` for full value; without it this covers crashes and deadlocks.
+    func testOneInstanceCanBeUsedFromManyThreads() {
+        // The real client, as only it has headers to update. Nothing listens on the port, so every
+        // request fails at once and its callbacks add to the contention.
+        let sdk = GrowthBookBuilder(
+            growthBookBuilderModel: GrowthBookModel(
+                apiHost: "http://127.0.0.1:9", clientKey: "shared-instance-test",
+                attributes: JSON(["id": "0"]), trackingClosure: { _, _ in },
+                backgroundSync: false
+            ),
+            networkDispatcher: CoreNetworkClient(),
+            ttlSeconds: 0,
+            cachingManager: CachingManager(apiKey: "shared-instance-test"),
+            refreshHandler: nil
+        ).initializer()
+
+        DispatchQueue.concurrentPerform(iterations: 200) { i in
+            switch i % 5 {
+            case 0: sdk.updateApiRequestHeaders(["X-Test": "\(i)"])
+            case 1: sdk.refreshCache()
+            case 2: sdk.setAttributes(attributes: ["id": "\(i)"])
+            case 3: _ = sdk.run(experiment: Experiment(key: "shared", variations: [0, 1]))
+            default: _ = sdk.isOn(feature: "missing")
+            }
+        }
+
+        XCTAssertTrue(sdk.run(experiment: Experiment(key: "shared", variations: [0, 1])).inExperiment)
+    }
 }

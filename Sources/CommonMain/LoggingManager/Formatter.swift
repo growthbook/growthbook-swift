@@ -7,7 +7,7 @@
 
 import Foundation
 
-public enum Component {
+public enum Component: Sendable {
     case date(String)
     case message
     case level
@@ -16,23 +16,37 @@ public enum Component {
     case column
     case function
     case location
-    case block(() -> Any?)
+    /// Runs on the thread that logs the message, so it may run on several threads at once.
+    case block(@Sendable () -> Any?)
 }
 
-open class Formatters {}
+open class Formatters: @unchecked Sendable {}
 
-open class Formatter: Formatters {
+open class Formatter: Formatters, @unchecked Sendable {
     /// The formatter format.
-    private var format: String
+    private let format: String
 
     /// The formatter components.
-    private var components: [Component]
+    private let components: [Component]
 
-    /// The date formatter.
+    /// The date formatter. Its format is set again for every date, and messages are formatted on the
+    /// thread that logs them, so it is used only under `dateFormatterLock`.
     private let dateFormatter = DateFormatter()
+    private let dateFormatterLock = NSLock()
 
-    /// The formatter logger.
-    weak var logger: GBLogger?
+    private let loggerLock = NSLock()
+    private weak var _logger: GBLogger?
+
+    /// The logger this formatter reads its theme from.
+    ///
+    /// `Formatter.default` is a shared instance, so this reference is reassigned whenever another
+    /// logger adopts the formatter — while formatting may be reading it from a different thread.
+    /// The storage stays `weak` to avoid a retain cycle with the logger; the accessors make the
+    /// hand-off atomic, which is what `@unchecked Sendable` on this class promises.
+    var logger: GBLogger? {
+        get { loggerLock.lock(); defer { loggerLock.unlock() }; return _logger }
+        set { loggerLock.lock(); defer { loggerLock.unlock() }; _logger = newValue }
+    }
 
     /// The formatter textual representation.
     var description: String {
@@ -161,6 +175,9 @@ private extension Formatter {
      - returns: A formatted date.
      */
     func format(date: Date, dateFormat: String) -> String {
+        // One lock over both steps, or another thread could change the format in between.
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
         dateFormatter.dateFormat = dateFormat
         return dateFormatter.string(from: date)
     }

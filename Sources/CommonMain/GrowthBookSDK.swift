@@ -515,11 +515,23 @@ protocol GrowthBookProtocol: AnyObject {
 /// The main export of the libraries is a simple GrowthBook wrapper class that takes a Context object in the constructor.
 ///
 /// It exposes two main methods: feature and run.
-@objc public class GrowthBookSDK: NSObject, FeaturesFlowDelegate {
-    var refreshHandler: CacheRefreshHandler?
+///
+/// One instance can be shared between threads and actors. The `@unchecked Sendable` conformance
+/// rests on `lock`: every mutable property below, and the state inside `contextManager`, is read and
+/// written only while holding it.
+///
+/// It does not cover what the app passes in. The tracking callback, subscriptions, plugins, and
+/// custom network, caching and sticky bucket implementations are called on whichever thread
+/// evaluates or applies an update, so they have to be safe to call from any thread.
+@objc public class GrowthBookSDK: NSObject, FeaturesFlowDelegate, @unchecked Sendable {
+    private var _refreshHandler: CacheRefreshHandler?
+    var refreshHandler: CacheRefreshHandler? {
+        get { withLock { _refreshHandler } }
+        set { withLock { _refreshHandler = newValue } }
+    }
     private var subscriptions: [ExperimentRunCallback] = []
-    private var networkDispatcher: NetworkProtocol
-    private var contextManager: ContextManager
+    private let networkDispatcher: NetworkProtocol
+    private let contextManager: ContextManager
     private var featureVM: FeaturesViewModel!
     private var forcedFeatures: JSON = JSON()
     private var attributeOverrides: JSON = JSON()
@@ -527,8 +539,8 @@ protocol GrowthBookProtocol: AnyObject {
     /// aren't dropped (JS also keeps its saved groups when a payload has none).
     private var appSavedGroups: JSON?
     private var evalContext: EvalContext? = nil
-    private var ttlSeconds: Int
-    var cachingManager: CachingLayer
+    private let ttlSeconds: Int
+    let cachingManager: CachingLayer
 
     private let lock = NSRecursiveLock()
     /// True once the session's initial features have been applied.
@@ -621,7 +633,7 @@ protocol GrowthBookProtocol: AnyObject {
          preloadedContextualBanditsUnreadable: Bool = false,
          appSavedGroups: JSON? = nil) {
         self.contextManager = contextManager
-        self.refreshHandler = refreshHandler
+        self._refreshHandler = refreshHandler
         self.networkDispatcher = networkDispatcher
         self.appSavedGroups = appSavedGroups
         self.cachingManager = cachingManager
@@ -648,42 +660,43 @@ protocol GrowthBookProtocol: AnyObject {
         // Set on the preload path too: later refreshes and streamed payloads need it
         featureVM.encryptionKey = globalConfig.encryptionKey ?? ""
 
-        if let features = features {
-            contextManager.updateEvalData { data in
-                data.features = features
+        // The fetch and the stream below call back on other threads, possibly before init returns.
+        withLock {
+            if let features = features {
+                contextManager.updateEvalData { data in
+                    data.features = features
+                }
+                if globalConfig.stableSession {
+                    sessionEstablished = true
+                }
+            } else {
+                refreshCache()
             }
-            if globalConfig.stableSession {
-                // Safe to set without withLock: the object has not yet escaped to other
-                // threads at this point in init(), so no concurrent access is possible.
-                sessionEstablished = true
-            }
-        } else {
-            refreshCache()
-        }
 
-        if let savedGroups {
-            contextManager.updateEvalData { data in
-                data.savedGroups = savedGroups
-            }
-        }
-
-        // if the SSE URL is available and background sync variable is set to true, then we have to connect to SSE Server
-        if let sseURL = contextManager.getSSEUrl(), globalConfig.backgroundSync {
-            featureVM.connectBackgroundSync(sseUrl: sseURL)
-        }
-
-        // Logger setup. if we have logHandler we have to re-initialise logger
-        logger.minLevel = logLevel
-
-        if let service = globalConfig.stickyBucketService,
-           let docs = evalData.stickyBucketAssignmentDocs {
-            for (_, doc) in docs {
-                service.saveAssignments(doc: doc) { _ in
-                    // Ignore hydration errors
+            if let savedGroups {
+                contextManager.updateEvalData { data in
+                    data.savedGroups = savedGroups
                 }
             }
+
+            // if the SSE URL is available and background sync variable is set to true, then we have to connect to SSE Server
+            if let sseURL = contextManager.getSSEUrl(), globalConfig.backgroundSync {
+                featureVM.connectBackgroundSync(sseUrl: sseURL)
+            }
+
+            // Logger setup. if we have logHandler we have to re-initialise logger
+            logger.minLevel = logLevel
+
+            if let service = globalConfig.stickyBucketService,
+               let docs = evalData.stickyBucketAssignmentDocs {
+                for (_, doc) in docs {
+                    service.saveAssignments(doc: doc) { _ in
+                        // Ignore hydration errors
+                    }
+                }
+            }
+            refreshStickyBucketService()
         }
-        refreshStickyBucketService()
 
         let clientKey = globalConfig.clientKey ?? ""
         globalConfig.pluginRegistry.initialize(clientKey: clientKey)
@@ -1251,15 +1264,20 @@ protocol GrowthBookProtocol: AnyObject {
     /// Updates API request headers for dynamic header management
     /// - Parameter headers: [String: String]
     @objc public func updateApiRequestHeaders(_ headers: [String: String]) {
-        if let networkClient = networkDispatcher as? CoreNetworkClient {
-            networkClient.apiRequestHeaders = headers
+        // Requests are built under the lock too, so one never sees the headers half replaced.
+        withLock {
+            if let networkClient = networkDispatcher as? CoreNetworkClient {
+                networkClient.apiRequestHeaders = headers
+            }
         }
     }
 
     /// Updates streaming host request headers for SSE connections
     @objc public func updateStreamingHostRequestHeaders(_ headers: [String: String]) {
-        if let networkClient = networkDispatcher as? CoreNetworkClient {
-            networkClient.streamingHostRequestHeaders = headers
+        withLock {
+            if let networkClient = networkDispatcher as? CoreNetworkClient {
+                networkClient.streamingHostRequestHeaders = headers
+            }
         }
     }
 

@@ -22,7 +22,7 @@ typealias Features = [String: Feature]
 /// Type Alias for Condition Element in GrowthBook Rules
 typealias Condition = JSON
 
-public struct ParentConditionInterface: Codable {
+public struct ParentConditionInterface: Codable, Sendable {
     public let id: String
     public let condition: JSON
     public let gate: Bool?
@@ -51,7 +51,7 @@ public typealias ExperimentRunCallback = (Experiment, ExperimentResult) -> Void
 typealias NameSpace = (String, Double, Double)
 
 /// Double Struct for GrowthBook Ranges
-public struct BucketRange: Codable {
+public struct BucketRange: Codable, Sendable {
     let number1: Double
     let number2: Double
     
@@ -86,7 +86,7 @@ public struct BucketRange: Codable {
     }
 }
 
-public enum SDKErrorCode: String {
+public enum SDKErrorCode: String, Sendable {
     case failedToLoadData
     case failedParsedData
     case failedMissingKey
@@ -122,7 +122,7 @@ public enum SDKErrorCode: String {
 }
 
 /// Meta info about the variations
-public struct VariationMeta: Codable {
+public struct VariationMeta: Codable, Sendable {
     /// Used to implement holdout groups
     let passthrough: Bool?
     /// A unique key for this variation
@@ -137,7 +137,7 @@ public struct VariationMeta: Codable {
     }
 }
 
-public struct Track: Codable {
+public struct Track: Codable, Sendable {
     public let experiment: Experiment?
     public let result: ExperimentResult?
     
@@ -148,7 +148,7 @@ public struct Track: Codable {
 }
 
 ///Used for remote feature evaluation to trigger the `TrackingCallback`
-public struct TrackData: Codable {
+public struct TrackData: Codable, Sendable {
     let experiment: Experiment
     let result: ExperimentResult
     
@@ -160,17 +160,19 @@ public struct TrackData: Codable {
 }
 
 /// Object used for mutual exclusion and filtering users out of experiments based on random hashes.
-@objc public class Filter: NSObject, Codable {
+///
+/// Immutable after init, which is what the `@unchecked Sendable` conformance rests on.
+@objc public class Filter: NSObject, Codable, @unchecked Sendable {
     /// The attribute to use (default to `"id"`)
-    var attribute: String?
+    let attribute: String?
     /// The seed used in the hash
-    var seed: String
+    let seed: String
     /// The hash version to use (default to `2`)
-    var hashVersion: Float
+    let hashVersion: Float
     /// Array of ranges that are included
-    var ranges: [BucketRange]
+    let ranges: [BucketRange]
     
-    var fallbackAttribute: String?
+    let fallbackAttribute: String?
     
     init(attribute: String?, seed: String, hashVersion: Float, ranges: [BucketRange], fallbackAttribute: String?) {
         self.attribute = attribute
@@ -187,5 +189,6 @@ public struct TrackData: Codable {
         self.ranges = json["ranges"]?.map({ key, value in
             BucketRange(json: value)
         }) ?? []
+        self.fallbackAttribute = nil
     }
 }
