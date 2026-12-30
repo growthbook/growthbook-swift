@@ -157,6 +157,9 @@ class FeaturesViewModel {
                       let encryptedString = String(data: experimentsData, encoding: .utf8),
                       let experiments = Crypto().getExperimentsFromEncryptedString(encryptedString, encryptionKey: encryptionKey) {
                 delegate?.experimentsReceived(experiments, isRemote: false)
+            } else {
+                occurredError = occurredError ?? .failedEncryptedExperiments
+                if logging { logger.error("Failed get experiments from cached experiments") }
             }
         }
 

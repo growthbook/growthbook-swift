@@ -454,7 +454,9 @@ protocol GrowthBookProtocol: AnyObject {
         // Note: when hasPreloadedPayload was reset to false above (stableSession + empty payload),
         // this block is intentionally skipped. The fallback network fetch will write to cache
         // on its first successful response.
-        if hasPreloadedPayload && !initialFeatures.isEmpty,
+        // A payload with experiments but no features counts too, and is cached as a whole.
+        let hasExperiments = initialExperiments?.array?.isEmpty == false
+        if hasPreloadedPayload && (!initialFeatures.isEmpty || hasExperiments),
            let featureData = try? JSONEncoder().encode(initialFeatures) {
             cachingManager.saveContent(fileName: Constants.featureCache, content: featureData)
             // Cache the saved groups and bandits with the features they belong to, or clear them
@@ -1402,7 +1404,10 @@ protocol GrowthBookProtocol: AnyObject {
 
     func featuresAPIModelSuccessfully(model: FeaturesDataModel) {
         withLock {
-            refreshStickyBucketService(model)
+            // A locked session keeps its features and experiments, so it needs the assignments for
+            // those and not for the new payload's
+            let isLocked = contextManager.getGlobalConfig().stableSession && sessionEstablished
+            refreshStickyBucketService(isLocked ? nil : model)
         }
     }
 

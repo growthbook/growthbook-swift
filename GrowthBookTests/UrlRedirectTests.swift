@@ -183,6 +183,62 @@ final class UrlRedirectTests: XCTestCase {
         next.clearCache()
     }
 
+    func testPreloadWithOnlyExperimentsIsCached() throws {
+        let clientKey = "redirect-\(UUID().uuidString)"
+        let older = Data(try payload(to: "https://example.com/older").utf8)
+        _ = makeBuilder(clientKey: clientKey, payload: older).initializer()
+
+        var redirectOnly = try JSON(data: Data(payload(to: newHome).utf8))
+        redirectOnly["features"] = [:]
+        let first = makeBuilder(clientKey: clientKey, payload: try redirectOnly.rawData()).setURL(home).initializer()
+        XCTAssertEqual(first.getRedirectUrl(), newHome)
+
+        let offline = MockNetworkClient(successResponse: nil, error: URLError(.notConnectedToInternet))
+        let second = makeBuilder(clientKey: clientKey, network: offline).setURL(home).initializer()
+        XCTAssertEqual(second.getRedirectUrl(), newHome)
+        XCTAssertFalse(second.isOn(feature: "flag"), "The features are cached with the experiments")
+
+        _ = makeBuilder(clientKey: clientKey, payload: Data(#"{"features":{}}"#.utf8)).initializer()
+        let third = makeBuilder(clientKey: clientKey, network: offline).setURL(home).initializer()
+        XCTAssertEqual(third.getRedirectUrl(), newHome, "An empty preload leaves the cache alone")
+        third.clearCache()
+    }
+
+    func testStableSessionKeepsItsStickyAssignments() throws {
+        let service = InMemoryStickyBucketService()
+        service.docs["id||1"] = StickyAssignmentsDocument(attributeName: "id", attributeValue: "1",
+                                                          assignments: ["split__0": "0"])
+        let network = MockNetworkClient(successResponse: try payload(to: newHome), error: nil as Error?)
+        let sdk = makeBuilder(network: network).setStableSession(true)
+            .setStickyBucketService(stickyBucketService: service).setURL(home).initializer()
+        XCTAssertNil(sdk.getRedirectUrl(), "Assigned to the control, although the weights now give the redirect")
+
+        network.successResponse = #"{"features":{"flag":{"defaultValue":true}},"experiments":[]}"#
+        sdk.refreshCache()
+        XCTAssertNil(sdk.getRedirectUrl())
+        XCTAssertEqual(service.docs["id||1"]?.assignments, ["split__0": "0"])
+        sdk.clearCache()
+    }
+
+    func testUnreadableCachedExperimentsAreReportedAfterA304() throws {
+        let clientKey = "redirect-\(UUID().uuidString)"
+        let network = MockNetworkClient(successResponse: try payload(to: newHome, encryptedWith: encryptionKey), error: nil as Error?)
+        _ = makeBuilder(clientKey: clientKey, encryptionKey: encryptionKey, network: network).initializer()
+
+        network.successResponse = nil
+        network.error = NSError(domain: "HTTPError", code: 304)
+        let otherKey = Data(repeating: 9, count: 16).base64EncodedString()
+        for (key, expected) in [(encryptionKey, nil), (otherKey, SDKErrorCode.failedEncryptedExperiments)] {
+            var errors: [SDKError?] = []
+            let sdk = makeBuilder(clientKey: clientKey, encryptionKey: key, network: network)
+                .setRefreshHandler { errors.append($0) }.setURL(home).initializer()
+            XCTAssertEqual(errors.count, 1)
+            XCTAssertEqual(errors.last??.code, expected)
+            XCTAssertEqual(sdk.getRedirectUrl(), expected == nil ? newHome : nil)
+        }
+        makeBuilder(clientKey: clientKey).initializer().clearCache()
+    }
+
     func testStickyBucketAttributesIncludeThePayloadExperiments() {
         let experiment = Experiment(key: "exp", variations: [[:], [:]], hashAttribute: "deviceId", fallBackAttribute: "company")
         let context = EvalContext(globalContext: GlobalContext(experiments: [experiment]),
@@ -245,5 +301,24 @@ final class UrlRedirectTests: XCTestCase {
             ttlSeconds: 0
         )
         .setNetworkDispatcher(networkDispatcher: network ?? MockNetworkClient(successResponse: nil, error: nil as Error?))
+    }
+}
+
+private class InMemoryStickyBucketService: NSObject, StickyBucketServiceProtocol {
+    var docs: [String: StickyAssignmentsDocument] = [:]
+
+    func getAssignments(attributeName: String, attributeValue: String,
+                        completion: @escaping (StickyAssignmentsDocument?, Error?) -> Void) {
+        completion(docs["\(attributeName)||\(attributeValue)"], nil)
+    }
+
+    func saveAssignments(doc: StickyAssignmentsDocument, completion: @escaping (Error?) -> Void) {
+        docs["\(doc.attributeName)||\(doc.attributeValue)"] = doc
+        completion(nil)
+    }
+
+    func getAllAssignments(attributes: [String: String],
+                           completion: @escaping ([String: StickyAssignmentsDocument]?, Error?) -> Void) {
+        completion(docs.filter { attributes[$0.value.attributeName] == $0.value.attributeValue }, nil)
     }
 }
