@@ -1263,13 +1263,17 @@ protocol GrowthBookProtocol: AnyObject {
     /// The same as `getRedirectUrl()`, for experiments that the app defines instead of the payload's.
     /// A redirect experiment has `urlPatterns` and variations like `["urlRedirect": "https://…"]`,
     /// with an empty object as the control. Others are ignored.
+    ///
+    /// Saved sticky bucket assignments are loaded first. They only apply to this call when the
+    /// `StickyBucketServiceProtocol` calls back before returning, as the built-in one does.
     /// - Parameter experiments: [Experiment], in order of priority
     /// - Returns: `nil` when the user stays on the current URL.
     @objc public func getRedirectUrl(experiments: [Experiment]) -> String? {
         withLock {
-            UrlRedirects.redirectUrl(experiments: experiments,
-                                     currentUrl: contextManager.getEvaluationData().url,
-                                     run: { run(experiment: $0) })
+            loadStickyAssignments(for: experiments)
+            return UrlRedirects.redirectUrl(experiments: experiments,
+                                            currentUrl: contextManager.getEvaluationData().url,
+                                            run: { run(experiment: $0) })
         }
     }
 
@@ -1429,6 +1433,32 @@ protocol GrowthBookProtocol: AnyObject {
             self.withLock {
                 self.contextManager.updateEvalData { data in
                     data.stickyBucketAssignmentDocs = docs
+                }
+            }
+        }
+    }
+
+    /// Adds the assignments that `experiments` bucket on. The regular refresh only covers the features
+    /// and experiments of the payload, and running without a saved document would overwrite it.
+    private func loadStickyAssignments(for experiments: [Experiment]) {
+        guard let service = contextManager.getGlobalConfig().stickyBucketService else { return }
+
+        let evalData = contextManager.getEvaluationData()
+        var missing: [String: String] = [:]
+        for attribute in experiments.flatMap({ [$0.hashAttribute ?? "id", $0.fallbackAttribute] }).compactMap({ $0 }) {
+            let value = Utils.getHashAttribute(attr: attribute, attributes: evalData.attributes).hashValue
+            if !value.isEmpty, evalData.stickyBucketAssignmentDocs?["\(attribute)||\(value)"] == nil {
+                missing[attribute] = value
+            }
+        }
+        guard !missing.isEmpty else { return }
+
+        service.getAllAssignments(attributes: missing) { [weak self] docs, _ in
+            guard let self, let docs, !docs.isEmpty else { return }
+            self.withLock {
+                self.contextManager.updateEvalData { data in
+                    // What is already in memory is newer
+                    data.stickyBucketAssignmentDocs = (data.stickyBucketAssignmentDocs ?? [:]).merging(docs) { current, _ in current }
                 }
             }
         }

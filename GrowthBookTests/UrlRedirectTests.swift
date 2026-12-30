@@ -220,6 +220,27 @@ final class UrlRedirectTests: XCTestCase {
         sdk.clearCache()
     }
 
+    func testAppExperimentsKeepTheirStickyAssignments() {
+        let assignments = ["exp__0": "0", "other__0": "1"]
+        for stored in ["deviceId", "company"] {
+            let service = InMemoryStickyBucketService()
+            service.docs["\(stored)||x"] = StickyAssignmentsDocument(attributeName: stored, attributeValue: "x",
+                                                                    assignments: assignments)
+            let sdk = makeBuilder(attributes: ["deviceId": "x", "company": "x"])
+                .setStickyBucketService(stickyBucketService: service).setURL(home).initializer()
+            let experiment = Experiment(key: "exp", variations: [[:], ["urlRedirect": newHome]],
+                                        hashAttribute: "deviceId", fallBackAttribute: "company", weights: [0, 1],
+                                        meta: ["0", "1"].map { VariationMeta(json: ["key": JSON($0)]) },
+                                        urlPatterns: [UrlTarget(type: .simple, pattern: "example.com/home")])
+
+            XCTAssertNil(sdk.getRedirectUrl(experiments: [experiment]), "Assigned to the control by \(stored)")
+            XCTAssertEqual(service.docs["\(stored)||x"]?.assignments, assignments)
+
+            sdk.setAttributes(attributes: ["deviceId": "new", "company": "new"])
+            XCTAssertEqual(sdk.getRedirectUrl(experiments: [experiment]), newHome, "Another user")
+        }
+    }
+
     func testUnreadableCachedExperimentsAreReportedAfterA304() throws {
         let clientKey = "redirect-\(UUID().uuidString)"
         let network = MockNetworkClient(successResponse: try payload(to: newHome, encryptedWith: encryptionKey), error: nil as Error?)
