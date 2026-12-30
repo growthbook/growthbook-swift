@@ -50,6 +50,9 @@ public enum Type: Int {
 
 // MARK: - JSON Base
 
+/// The `@unchecked Sendable` conformance rests on what the storage can hold. It is typed `Any`, but
+/// everything goes through `unwrap` first, which copies nested containers, strings and other values
+/// and drops objects it cannot copy, so a `JSON` never shares mutable state with its creator.
 public struct JSON: @unchecked Sendable {
 
     /**
@@ -226,11 +229,24 @@ public struct JSON: @unchecked Sendable {
     public static var null: JSON { return JSON(NSNull()) }
 }
 
+/// Stands in for a nested object that JSON has no type for. Reading it gives `Type.unknown` and
+/// serialising the JSON around it fails, as with the object itself, but nothing mutable is retained.
+private struct UnsupportedValue: Hashable, Sendable {}
+
 /// Private method to unwarp an object recursively
+///
+/// Returns only values that are safe to share between threads: see `JSON`.
 private func unwrap(_ object: Any) -> Any {
     switch object {
     case let json as JSON:
         return unwrap(json.object)
+    // The casts below copy an `NSMutableString` or `NSMutableData`; returning `object` would keep it.
+    case let string as String:
+        return string
+    case is NSNumber:
+        return object
+    case is NSNull:
+        return NSNull()
     case let array as [Any]:
         return array.map(unwrap)
     case let dictionary as [String: Any]:
@@ -239,8 +255,20 @@ private func unwrap(_ object: Any) -> Any {
             d[pair.key] = unwrap(pair.value)
         }
         return d
+    // Not JSON types, but immutable once copied, so callers can still read them back.
+    case let data as Data:
+        return data
+    case let date as Date:
+        return date
+    case let url as URL:
+        return url
+    case let uuid as UUID:
+        return uuid
     default:
-        return object
+        // A nil optional holds nothing to share, and serialises as null.
+        let mirror = Mirror(reflecting: object)
+        if mirror.displayStyle == .optional && mirror.children.isEmpty { return object }
+        return UnsupportedValue()
     }
 }
 

@@ -373,3 +373,56 @@ class FormatterTests: XCTestCase {
         XCTAssertTrue(result.contains("99"))
     }
 }
+
+/// `JSON` claims `@unchecked Sendable`, so it must not keep mutable objects its creator can change.
+final class JSONValueIsolationTests: XCTestCase {
+
+    func testNestedMutableObjectsAreCopied() {
+        let text = NSMutableString(string: "before")
+        let list = NSMutableArray(array: [text])
+        let map = NSMutableDictionary(dictionary: ["text": text])
+        let bytes = NSMutableData(data: Data([1]))
+        let json = JSON(["text": text, "list": list, "map": map, "bytes": bytes] as [String: Any])
+
+        text.setString("after")
+        list.add("extra")
+        map["extra"] = 1
+        bytes.append(Data([2]))
+
+        XCTAssertEqual(json["text"].string, "before")
+        XCTAssertEqual(json["list"].arrayValue.map(\.stringValue), ["before"])
+        XCTAssertEqual(json["map"].dictionaryValue.mapValues(\.stringValue), ["text": "before"])
+        XCTAssertEqual(json.dictionaryObject?["bytes"] as? Data, Data([1]))
+    }
+
+    func testUnsupportedNestedObjectIsNotRetained() {
+        weak var retained: NSObject?
+        let json: JSON = autoreleasepool {
+            let object = NSObject()
+            retained = object
+            return JSON(["object": object, "id": "1"] as [String: Any])
+        }
+
+        XCTAssertNil(retained)
+        XCTAssertEqual(json["object"].type, .unknown)
+        XCTAssertEqual(json["id"].string, "1")
+        XCTAssertThrowsError(try json.rawData())
+    }
+
+    func testNestedValuesKeepTheirTypes() throws {
+        let date = Date(timeIntervalSince1970: 0)
+        let missing: String? = nil
+        let present: String? = "x"
+        let json = JSON(["int": 1, "double": 1.5, "bool": true, "null": NSNull(), "date": date,
+                         "missing": missing as Any, "present": present as Any] as [String: Any])
+
+        XCTAssertEqual(json["int"].int, 1)
+        XCTAssertEqual(json["double"].double, 1.5)
+        XCTAssertEqual(json["bool"].type, .bool)
+        XCTAssertEqual(json["null"].type, .null)
+        XCTAssertNil(json["missing"].string)
+        XCTAssertEqual(json["present"].string, "x")
+        XCTAssertEqual(json.dictionaryObject?["date"] as? Date, date)
+        XCTAssertNoThrow(try JSON(["bool": true, "missing": missing as Any] as [String: Any]).rawData())
+    }
+}
