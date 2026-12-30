@@ -35,10 +35,11 @@ final class UrlTargetingTests: XCTestCase {
         }
     }
 
+    private func matches(_ pattern: String, _ url: String) -> Bool {
+        UrlTargeting.isTargeted(url: url, targets: [UrlTarget(type: .regex, pattern: pattern)])
+    }
+
     func testJsRegexSyntax() {
-        func matches(_ pattern: String, _ url: String) -> Bool {
-            UrlTargeting.isTargeted(url: url, targets: [UrlTarget(type: .regex, pattern: pattern)])
-        }
         XCTAssertTrue(matches("", "https://example.com/a"))
         XCTAssertTrue(matches("#a{2}/{id}$", "https://example.com/#aa/{id}"))
         XCTAssertTrue(matches("^[^[]+$", "https://example.com/a"))
@@ -51,6 +52,51 @@ final class UrlTargetingTests: XCTestCase {
         XCTAssertFalse(matches("(", "https://example.com/("))
         XCTAssertFalse(matches("[a", "https://example.com/a"))
         XCTAssertFalse(matches("a\\", "https://example.com/a"))
+    }
+
+    func testRegexGroupNames() {
+        XCTAssertTrue(matches("/products/(?<product_id>[0-9]+)$", "https://example.com/products/123"))
+        XCTAssertTrue(matches(#"/(?<$a>\d)(?<b_1>\d)\k<b_1>\k<$a>$"#, "https://example.com/1221"))
+        XCTAssertFalse(matches(#"/(?<$a>\d)(?<b_1>\d)\k<b_1>\k<$a>$"#, "https://example.com/1212"))
+        XCTAssertTrue(matches(#"(?<=/)\k$"#, "https://example.com/k"), "A literal, as no group has a name")
+        XCTAssertFalse(matches("/(?<1a>b)", "https://example.com/b"))
+        XCTAssertFalse(matches(#"/(?<a>b)\k<c>"#, "https://example.com/bb"))
+    }
+
+    func testRegexReferences() {
+        let optional = #"^/(shop/)?products/\1[0-9]+$"#
+        XCTAssertTrue(matches(optional, "https://example.com/products/123"), "The unmatched group is empty")
+        XCTAssertTrue(matches(optional, "https://example.com/shop/products/shop/123"))
+        XCTAssertFalse(matches(optional, "https://example.com/shop/products/123"))
+
+        XCTAssertTrue(matches(#"^/((a)|b)-\2c\1$"#, "https://example.com/b-cb"))
+        XCTAssertTrue(matches(#"^/\1(a)$"#, "https://example.com/a"), "The group comes later")
+        XCTAssertTrue(matches(#"^/(a\1)$"#, "https://example.com/a"), "The group isn't closed yet")
+        XCTAssertTrue(matches(#"^/\141(b)[\143]$"#, "https://example.com/abc"), "Octal character codes")
+    }
+
+    func testRegexSyntaxThatJsRejectsNeverMatches() {
+        for pattern in ["^/a++$", "^/a*+", "^/a?+", "^/a{2}+", "^/a**", "^/(?>a)", "^/(?i)a", "^/(?x:a)", "^/(?#b)a",
+                        "^*/a", "/|+a", "(*a)", "/a)", "(/a", "/a{2,1}", "{1}a"] {
+            XCTAssertFalse(matches(pattern, "https://example.com/aaa"), pattern)
+        }
+        XCTAssertTrue(matches("^/a+?a{1,}?$", "https://example.com/aaa"))
+        XCTAssertTrue(matches("^/(?i:A)+$", "https://example.com/aaa"))
+    }
+
+    func testFiveUnderscoresAreAWildcardAsInJs() {
+        func matchesSimple(_ pattern: String) -> Bool {
+            UrlTargeting.isTargeted(url: "https://example.com/files/report.json",
+                                    targets: [UrlTarget(type: .simple, pattern: pattern)])
+        }
+        XCTAssertTrue(matchesSimple("/files/_____.json"))
+        XCTAssertFalse(matchesSimple("/files/____.json"))
+    }
+
+    func testParameterNamesAreComparedByCodeUnits() {
+        let targets = [UrlTarget(type: .simple, pattern: "/?caf\u{E9}=1")]
+        XCTAssertTrue(UrlTargeting.isTargeted(url: "https://example.com/?cafe\u{301}=2&caf\u{E9}=1", targets: targets))
+        XCTAssertFalse(UrlTargeting.isTargeted(url: "https://example.com/?cafe\u{301}=1", targets: targets))
     }
 
     func testPathThatLooksLikeAHostIsKeptApart() {
@@ -183,6 +229,43 @@ final class UrlTargetingTests: XCTestCase {
         XCTAssertEqual(client.urls.count, 2, "Not repeated after a success")
     }
 
+    func testARecoveredRefreshStopsTheRetry() {
+        let client = PostRecorder(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeBuilder(remoteEval: true, ttlSeconds: 0).setNetworkDispatcher(networkDispatcher: client).initializer()
+
+        client.successResponse = nil
+        client.error = URLError(.notConnectedToInternet)
+        sdk.setURL("https://example.com/a")
+        client.successResponse = MockResponse().successResponse
+        client.urls.removeAll()
+        sdk.refreshCache()
+        XCTAssertEqual(client.urls, ["https://example.com/a"])
+
+        sdk.setURL("https://example.com/a")
+        XCTAssertEqual(client.urls.count, 1, "The refresh already evaluated this URL")
+    }
+
+    func testAnUnusableReplyIsStillRetried() {
+        let client = PostRecorder(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeBuilder(remoteEval: true).setNetworkDispatcher(networkDispatcher: client).initializer()
+
+        client.successResponse = "not json"
+        sdk.setURL("https://example.com/a")
+        client.urls.removeAll()
+        sdk.setURL("https://example.com/a")
+        XCTAssertEqual(client.urls.count, 1)
+    }
+
+    func testUrlsThatDifferOnlyInUnicodeFormAreDifferent() {
+        let client = PostRecorder(successResponse: MockResponse().successResponse, error: nil as Error?)
+        let sdk = makeBuilder(remoteEval: true).setNetworkDispatcher(networkDispatcher: client).initializer()
+        client.urls.removeAll()
+
+        sdk.setURL("https://example.com/caf\u{E9}")
+        sdk.setURL("https://example.com/cafe\u{301}")
+        XCTAssertEqual(client.urls.count, 2)
+    }
+
     func testReadmeExample() {
         let experiment = Experiment(key: "pricing-page", variations: ["control", "new"], urlPatterns: [
             UrlTarget(type: .simple, pattern: "example.com/pricing*"),
@@ -196,14 +279,15 @@ final class UrlTargetingTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeBuilder(remoteEval: Bool = false, onTrack: @escaping () -> Void = {}) -> GrowthBookBuilder {
+    private func makeBuilder(remoteEval: Bool = false, ttlSeconds: Int = 60, onTrack: @escaping () -> Void = {}) -> GrowthBookBuilder {
         GrowthBookBuilder(
             apiHost: "https://host.com",
             clientKey: "sdk-url-targeting",
             attributes: ["id": UUID().uuidString],
             trackingCallback: { _, _ in onTrack() },
             backgroundSync: false,
-            remoteEval: remoteEval
+            remoteEval: remoteEval,
+            ttlSeconds: ttlSeconds
         )
         .setNetworkDispatcher(networkDispatcher: MockNetworkClient(successResponse: MockResponse().successResponse, error: nil))
     }

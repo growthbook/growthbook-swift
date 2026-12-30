@@ -81,7 +81,7 @@ enum UrlTargeting {
 
         let actualParams = actual.searchParams
         return expected.searchParams.allSatisfy { param in
-            matchesPart(actualParams.first { $0.name == param.name }?.value ?? "", param.value)
+            matchesPart(actualParams.first { Common.sameCodeUnits($0.name, param.name) }?.value ?? "", param.value)
         }
     }
 

@@ -940,6 +940,10 @@ protocol GrowthBookProtocol: AnyObject {
         withLock { remoteEvalFailed = contextManager.getGlobalConfig().remoteEval }
     }
 
+    func remoteEvalReplyReceived() {
+        withLock { remoteEvalFailed = false }
+    }
+
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool) {
         withLock {
             refreshHandler?(error)
@@ -1226,7 +1230,10 @@ protocol GrowthBookProtocol: AnyObject {
     /// - Parameter url: String?
     @objc public func setURL(_ url: String?) {
         withLock {
-            guard url != contextManager.getEvaluationData().url || remoteEvalFailed else { return }
+            // Compared by code units: strings that are equal in Swift can be different URLs
+            let current = contextManager.getEvaluationData().url
+            let isSame = url.map { Array($0.utf16) } == current.map { Array($0.utf16) }
+            guard !isSame || remoteEvalFailed else { return }
             self.contextManager.updateEvalData { data in
                 data.url = url
             }

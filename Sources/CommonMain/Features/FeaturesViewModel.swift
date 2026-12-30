@@ -14,6 +14,9 @@ protocol FeaturesFlowDelegate: AnyObject {
     /// A payload arrived that carries no saved groups at all — neither plain nor encrypted.
     func savedGroupsCleared(isRemote: Bool)
     func featuresUpdateIsComplete(error: SDKError?, isRemote: Bool)
+    /// A reply to the newest remote-eval request arrived. Called before it is read, so a reply that
+    /// turns out to be unusable still reports `featuresFetchFailed` afterwards.
+    func remoteEvalReplyReceived()
     /// Runs `body` under the lock that guards the delegate's state, so a check and the update it
     /// guards can't interleave with other updates.
     func performLocked(_ body: () -> Void)
@@ -24,6 +27,8 @@ extension FeaturesFlowDelegate {
     func contextualBanditsCleared(isRemote: Bool) {}
     /// Default no-op: only GrowthBookSDK owns saved-group state.
     func savedGroupsCleared(isRemote: Bool) {}
+    /// Default no-op: only GrowthBookSDK retries failed remote evaluations.
+    func remoteEvalReplyReceived() {}
     func performLocked(_ body: () -> Void) { body() }
 }
 
@@ -205,6 +210,7 @@ class FeaturesViewModel {
                 guard isCurrent else { return }
                 switch result {
                 case .success(let data):
+                    self.delegate?.remoteEvalReplyReceived()
                     self.prepareFeaturesData(data: data)
                 case .failure(let error):
                     logger.error("Failed get features: \(error.localizedDescription)")

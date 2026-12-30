@@ -418,22 +418,38 @@ public class Utils {
     /// The variation that a query parameter named `id` forces. As in the JS SDK, the string is read
     /// without parsing it as a URL, the name is compared undecoded and the first match decides.
     static func getQueryStringOverride(id: String, urlString: String?, numberOfVariations: Int) -> Int? {
-        let parts = (urlString ?? "").components(separatedBy: "?")
+        // Split by scalar: a character can also include a combining mark after the delimiter
+        func split(_ text: Substring.UnicodeScalarView, _ separator: Unicode.Scalar) -> [Substring.UnicodeScalarView] {
+            text.split(separator: separator, omittingEmptySubsequences: false)
+        }
+        let parts = split(Substring(urlString ?? "").unicodeScalars, "?")
         guard parts.count > 1 else { return nil }
 
-        let query = parts[1].components(separatedBy: "#")[0]
-        for pair in query.components(separatedBy: "&") {
-            let nameAndValue = pair.components(separatedBy: "=")
-            guard nameAndValue[0] == id else { continue }
-            // Like parseInt, which ignores what follows the number
-            guard nameAndValue.count > 1,
-                  let variation = Int(nameAndValue[1].prefix { ("0"..."9").contains($0) }),
-                  variation < numberOfVariations else { return nil }
+        for pair in split(split(parts[1], "#")[0], "&") {
+            let nameAndValue = split(pair, "=")
+            guard Common.sameCodeUnits(String(nameAndValue[0]), id) else { continue }
+            guard nameAndValue.count > 1, let variation = parseInt(nameAndValue[1]),
+                  (0..<numberOfVariations).contains(variation) else { return nil }
             return variation
         }
         return nil
     }
-    
+
+    /// JavaScript's `parseInt`: skips leading whitespace, takes a sign and a `0x` prefix, and ignores
+    /// what follows the number.
+    /// - Returns: `nil` when there is no number or it doesn't fit an `Int`.
+    private static func parseInt(_ text: Substring.UnicodeScalarView) -> Int? {
+        var rest = text.drop { ($0.properties.isWhitespace && $0 != "\u{85}") || $0 == "\u{FEFF}" }
+        let isNegative = rest.first == "-"
+        if isNegative || rest.first == "+" { rest = rest.dropFirst() }
+
+        let isHex = rest.starts(with: "0x".unicodeScalars) || rest.starts(with: "0X".unicodeScalars)
+        let digits = (isHex ? rest.dropFirst(2) : rest).prefix {
+            isHex ? $0.properties.isASCIIHexDigit : ("0"..."9").contains($0)
+        }
+        return Int(String(digits), radix: isHex ? 16 : 10).map { isNegative ? -$0 : $0 }
+    }
+
     /// Creates an EvalContext from a Context object.
     /// 
     /// - Deprecated: This method is deprecated. Use `ContextManager.getEvalContext()` instead.

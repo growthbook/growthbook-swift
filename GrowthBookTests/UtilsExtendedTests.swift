@@ -269,6 +269,17 @@ class UtilsExtendedTests: XCTestCase {
         XCTAssertNil(override("https://example.com/#exp=1"))
         XCTAssertNil(override("https://example.com/?exp"))
         XCTAssertNil(override("https://example.com/?exp=-1"))
+        XCTAssertEqual(override("https://example.com/?exp=+1"), 1)
+        XCTAssertEqual(override("https://example.com/?exp= \u{FEFF}1"), 1)
+        XCTAssertEqual(override("https://example.com/?exp=-0"), 0)
+        XCTAssertEqual(override("https://example.com/?exp=0x1"), 1)
+        XCTAssertNil(override("https://example.com/?exp=+ 1"))
+        XCTAssertNil(override("https://example.com/?exp=%201"), "Not decoded")
+    }
+
+    func testGetQueryStringOverrideComparesCodeUnits() {
+        let url = "https://example.com/?cafe\u{301}=0&caf\u{E9}=1\u{301}"
+        XCTAssertEqual(Utils.getQueryStringOverride(id: "caf\u{E9}", urlString: url, numberOfVariations: 2), 1)
     }
 
     func testGetQueryStringOverrideReturnsVariationIndex() {
