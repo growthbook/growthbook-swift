@@ -28,8 +28,10 @@ open class Formatter: Formatters, @unchecked Sendable {
     /// The formatter components.
     private let components: [Component]
 
-    /// The date formatter.
+    /// The date formatter. Its format is set again for every date, and messages are formatted on the
+    /// thread that logs them, so it is used only under `dateFormatterLock`.
     private let dateFormatter = DateFormatter()
+    private let dateFormatterLock = NSLock()
 
     private let loggerLock = NSLock()
     private weak var _logger: GBLogger?
@@ -172,6 +174,9 @@ private extension Formatter {
      - returns: A formatted date.
      */
     func format(date: Date, dateFormat: String) -> String {
+        // One lock over both steps, or another thread could change the format in between.
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
         dateFormatter.dateFormat = dateFormat
         return dateFormatter.string(from: date)
     }

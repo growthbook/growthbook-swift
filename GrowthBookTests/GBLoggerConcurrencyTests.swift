@@ -56,4 +56,26 @@ final class GBLoggerConcurrencyTests: XCTestCase {
         XCTAssertEqual(finished, .success, "Logging and reconfiguration must not deadlock")
         XCTAssertTrue([Level.trace, .error].contains(logger.minLevel))
     }
+
+    /// Messages are formatted on the thread that logs them, and all of a formatter's date components
+    /// share one `DateFormatter`. Two different formats make a lost race visible: a thread that
+    /// formats with the other component's format returns the wrong text.
+    func testConcurrentDateFormattingKeepsEachFormat() {
+        let formatter = Formatter("%@|%@", [.date("yyyy"), .date("'time'")])
+        let date = Date(timeIntervalSince1970: 1_600_000_000)
+        let lock = NSLock()
+        var unexpected: [String] = []
+
+        DispatchQueue.concurrentPerform(iterations: 2_000) { _ in
+            let text = formatter.format(level: .info, items: [], separator: "", terminator: "",
+                                        file: "", line: 0, column: 0, function: "", date: date)
+            if text != "2020|time" {
+                lock.lock()
+                unexpected.append(text)
+                lock.unlock()
+            }
+        }
+
+        XCTAssertEqual(unexpected, [])
+    }
 }
