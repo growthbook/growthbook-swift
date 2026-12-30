@@ -43,6 +43,8 @@ public struct GrowthBookModel {
     public var plugins: [GrowthBookPlugin] = []
     /// The ids of the remote saved groups the user is in, or nil while unresolved.
     public var remoteGroupIds: [String]? = nil
+    /// The current URL, for URL targeting and query string overrides.
+    public var url: String? = nil
 
     /// Initialize GrowthBookModel.
     ///

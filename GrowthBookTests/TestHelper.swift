@@ -138,7 +138,7 @@ class TestHelper {
     ///
     /// `failIfMissing` is on for the conformance corpus, because every spec-driven test depends on
     /// it and a silent miss reports success without evaluating anything.
-    private func loadJSON(named name: String, failIfMissing: Bool = false) -> JSON? {
+    func loadJSON(named name: String, failIfMissing: Bool = false) -> JSON? {
         for bundle in Self.candidateBundles {
             guard
                 let path = bundle.path(forResource: name, ofType: "json"),

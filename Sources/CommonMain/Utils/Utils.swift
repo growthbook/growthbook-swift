@@ -415,57 +415,23 @@ public class Utils {
         )
     }
     
-    static func parseQueryString(_ queryString: String?) -> [String: String] {
-        var map: [String: String] = [:]
-        
-        guard let queryString = queryString, !queryString.isEmpty else {
-            return map
-        }
-        
-        let params = queryString.split(separator: "&")
-        for param in params {
-            let keyValuePair = param.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            
-            guard let name = keyValuePair.first?.removingPercentEncoding,
-                  !name.isEmpty else {
-                continue
-            }
-            
-            let value = keyValuePair.count > 1
-            ? keyValuePair[1].removingPercentEncoding ?? ""
-            : ""
-            
-            map[name] = value
-        }
-        
-        return map
-    }
-    
-    static func getQueryStringOverride(id: String, url: URL, numberOfVariations: Int) -> Int? {
-        let queryMap = parseQueryString(url.query)
-        
-        guard let possibleValue = queryMap[id] else {
-            return nil
-        }
-        
-        if let variationValue = Int(possibleValue),
-           variationValue >= 0 && variationValue < numberOfVariations {
-            return variationValue
-        } else {
-            return nil
-        }
-    }
-    
+    /// The variation that a query parameter named `id` forces. As in the JS SDK, the string is read
+    /// without parsing it as a URL, the name is compared undecoded and the first match decides.
     static func getQueryStringOverride(id: String, urlString: String?, numberOfVariations: Int) -> Int? {
-        guard let urlString = urlString, !urlString.isEmpty else {
-            return nil
+        let parts = (urlString ?? "").components(separatedBy: "?")
+        guard parts.count > 1 else { return nil }
+
+        let query = parts[1].components(separatedBy: "#")[0]
+        for pair in query.components(separatedBy: "&") {
+            let nameAndValue = pair.components(separatedBy: "=")
+            guard nameAndValue[0] == id else { continue }
+            // Like parseInt, which ignores what follows the number
+            guard nameAndValue.count > 1,
+                  let variation = Int(nameAndValue[1].prefix { ("0"..."9").contains($0) }),
+                  variation < numberOfVariations else { return nil }
+            return variation
         }
-        
-        guard let url = URL(string: urlString) else {
-            return nil
-        }
-        
-        return getQueryStringOverride(id: id, url: url, numberOfVariations: numberOfVariations)
+        return nil
     }
     
     /// Creates an EvalContext from a Context object.

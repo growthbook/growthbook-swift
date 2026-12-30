@@ -55,6 +55,7 @@ import Foundation
   /// Contextual bandit definitions from the feature payload, keyed by bandit ref
   public var contextualBandits: JSON?
 
+  /// The current URL, for URL targeting and query string overrides
   public var url: String? = nil
 
   public var forcedFeatureValues: JSON? = nil

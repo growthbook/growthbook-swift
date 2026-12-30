@@ -256,30 +256,20 @@ class UtilsExtendedTests: XCTestCase {
         XCTAssertEqual(Utils.hash(seed: "", value: "jos\u{E9}", version: 1), 0.586)
     }
 
-    // MARK: - parseQueryString
-
-    func testParseQueryStringBasic() {
-        let result = Utils.parseQueryString("foo=bar&baz=qux")
-        XCTAssertEqual(result["foo"], "bar")
-        XCTAssertEqual(result["baz"], "qux")
-    }
-
-    func testParseQueryStringEmpty() {
-        XCTAssertTrue(Utils.parseQueryString(nil).isEmpty)
-        XCTAssertTrue(Utils.parseQueryString("").isEmpty)
-    }
-
-    func testParseQueryStringWithPercentEncoding() {
-        let result = Utils.parseQueryString("name=hello%20world")
-        XCTAssertEqual(result["name"], "hello world")
-    }
-
-    func testParseQueryStringKeyWithoutValue() {
-        let result = Utils.parseQueryString("flag=")
-        XCTAssertEqual(result["flag"], "")
-    }
-
     // MARK: - getQueryStringOverride
+
+    func testGetQueryStringOverrideReadsTheStringLikeJS() {
+        func override(_ url: String) -> Int? {
+            Utils.getQueryStringOverride(id: "exp", urlString: url, numberOfVariations: 2)
+        }
+        XCTAssertEqual(override("https://example.com/a b?exp=1"), 1, "Not a valid URL for older OS versions")
+        XCTAssertEqual(override("https://example.com/?exp=1&exp=0"), 1, "The first parameter decides")
+        XCTAssertNil(override("https://example.com/?exp=5&exp=0"))
+        XCTAssertEqual(override("https://example.com/?a=1&exp=1x#exp=0"), 1)
+        XCTAssertNil(override("https://example.com/#exp=1"))
+        XCTAssertNil(override("https://example.com/?exp"))
+        XCTAssertNil(override("https://example.com/?exp=-1"))
+    }
 
     func testGetQueryStringOverrideReturnsVariationIndex() {
         let result = Utils.getQueryStringOverride(id: "my-exp", urlString: "https://example.com?my-exp=1", numberOfVariations: 3)
