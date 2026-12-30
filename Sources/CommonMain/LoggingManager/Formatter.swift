@@ -7,7 +7,7 @@
 
 import Foundation
 
-public enum Component {
+public enum Component: Sendable {
     case date(String)
     case message
     case level
@@ -16,7 +16,8 @@ public enum Component {
     case column
     case function
     case location
-    case block(() -> Any?)
+    /// Runs on the thread that logs the message, so it may run on several threads at once.
+    case block(@Sendable () -> Any?)
 }
 
 open class Formatters: @unchecked Sendable {}
